@@ -1,27 +1,34 @@
-from os import getenv
-from functools import lru_cache
 
-from dotenv import load_dotenv
-from pymongo.mongo_client import MongoClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
-if getenv("ENVIRONMENT") != "production":
-    load_dotenv()
-
-uri = getenv("MONGODB_CONNECTION_STRING")
+from src.core.config import settings
 
 
-@lru_cache(maxsize=1)
-def get_database_connection():
-    # Create a new client with connection pooling
-    client = MongoClient(
-        uri,
-        maxPoolSize=50,  # Adjust based on your application needs
-        retryWrites=True,
-        connectTimeoutMS=5000,
-        serverSelectionTimeoutMS=5000,
-    )
-    return client.portal
+engine = create_engine(
+    settings.database_url,
+    pool_pre_ping=True,
+    connect_args={
+        "connect_timeout": 10,
+        "sslmode": "require"
+    }
+)
 
 
-# Get database instance
-db = get_database_connection()
+SessionLocal = sessionmaker(
+    bind=engine,
+    autoflush=False,
+    autocommit=False
+)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()

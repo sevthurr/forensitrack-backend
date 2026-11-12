@@ -1,24 +1,53 @@
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
-# from .database.core import engine, Base
-
-# import models here
-
-#
-from .api import register_routes
-from .logging import configure_logging, LogLevels
+from src.core.config import settings
+from src.api import register_routes
+from src.logging import configure_logging, LogLevels
 
 configure_logging(log_level=LogLevels.info)
 
-app = FastAPI()
+tags_metadata = [
+    {"name": "Authentication", "description": "JWT authentication and identity validation."},
+    {"name": "Users", "description": "Administrator user provisioning and profile management."},
+    {"name": "Cases", "description": "Investigation case tracking and investigator assignments."},
+    {"name": "Evidence", "description": "Digital evidence registration, storage, and SHA-256 integrity verification."},
+    {"name": "Chain of Custody", "description": "Atomic evidence custody transfers and immutable transfer histories."},
+    {"name": "Audit Logs", "description": "System-wide immutable audit trail and security event queries."},
+    {"name": "Reports", "description": "Cryptographically verified ReportLab PDF case report generation."},
+    {"name": "Dashboard", "description": "Real-time metrics, case status counts, and activity timelines."},
+]
 
-# Base.metadata.create_all(engine)
+app = FastAPI(
+    title="ForensiTrack API",
+    description="Web-based digital evidence management system backend with SHA-256 integrity verification, chain-of-custody tracking, and centralized audit logging.",
+    version="1.0.0",
+    openapi_tags=tags_metadata,
+)
+
+# CORS Configuration
+origins = settings.get_cors_origins_list()
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins if origins else ["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 register_routes(app=app)
 
 
-@app.get("/")
+@app.get("/", tags=["Health"])
 def home():
     return {
-        "message": "Hello World! This is the home page of the API. Please visit /docs to see the API documentation."
+        "system": settings.app_name,
+        "environment": settings.app_env,
+        "status": "online",
+        "docs_url": "/docs",
     }
+
+
+@app.get("/health", tags=["Health"])
+def health_check():
+    return {"status": "healthy"}

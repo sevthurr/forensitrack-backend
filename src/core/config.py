@@ -1,0 +1,33 @@
+
+from pathlib import Path
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+BASE_DIR = Path(__file__).resolve().parents[2]
+ENV_FILE = BASE_DIR / ".env"
+
+
+class Settings(BaseSettings):
+    app_name: str = "ForensiTrack API"
+    app_env: str = "development"
+
+    database_url: str
+    supabase_url: str
+    supabase_publishable_key: str
+    supabase_service_role_key: str | None = None
+    supabase_storage_bucket: str = "evidence"
+
+    cors_origins: str = "http://localhost:5173,http://localhost:3000,http://127.0.0.1:5173,http://127.0.0.1:3000"
+    max_upload_size_bytes: int = 52428800  # 50 MB
+
+    def get_cors_origins_list(self) -> list[str]:
+        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    model_config = SettingsConfigDict(
+        env_file=ENV_FILE,
+        env_file_encoding="utf-8",
+        extra="ignore"
+    )
+
+
+settings = Settings()
+
