@@ -1,9 +1,12 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from slowapi import _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
 
 from src.core.config import settings
 from src.api import register_routes
 from src.logging import configure_logging, LogLevels
+from src.rate_limiting import limiter
 
 configure_logging(log_level=LogLevels.info)
 
@@ -24,6 +27,8 @@ app = FastAPI(
     version="1.0.0",
     openapi_tags=tags_metadata,
 )
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 # CORS Configuration
 origins = settings.get_cors_origins_list()

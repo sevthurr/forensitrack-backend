@@ -17,10 +17,17 @@ class Settings(BaseSettings):
     supabase_storage_bucket: str = "evidence"
 
     cors_origins: str = "http://localhost:5173,http://localhost:3000,http://127.0.0.1:5173,http://127.0.0.1:3000"
+    frontend_url: str = "http://localhost:5173"
+    invite_redirect_url: str | None = None
     max_upload_size_bytes: int = 52428800  # 50 MB
 
     def get_cors_origins_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    def get_invite_redirect_url(self) -> str:
+        if self.invite_redirect_url and self.invite_redirect_url.strip():
+            return self.invite_redirect_url.strip()
+        return f"{self.frontend_url.rstrip('/')}/#/accept-invite"
 
     model_config = SettingsConfigDict(
         env_file=ENV_FILE,

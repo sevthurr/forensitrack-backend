@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ForensiTrack Account Invitation</title>
+</head>
+
+<body
+  style="margin:0;padding:0;background-color:#0e0f12;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#f5f5f5;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0"
+    style="background-color:#0e0f12;padding:32px 16px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0"
+          style="max-width:560px;background-color:#16181d;border:1px solid #272a33;border-radius:12px;overflow:hidden;">
+          <tr>
+            <td style="padding:28px 32px;border-bottom:1px solid #272a33;background-color:#111317;">
+              <div style="font-size:20px;font-weight:700;letter-spacing:0.06em;color:#d4af37;">
+                FORENSITRACK
+              </div>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:32px;">
+              <h1 style="margin:0 0 12px 0;font-size:22px;font-weight:600;color:#ffffff;">
+                You're invited to ForensiTrack
+              </h1>
+
+              <p style="margin:0 0 16px 0;font-size:14px;line-height:1.6;color:#d1d5db;">
+                Hello{{ if .Data.full_name }} {{ .Data.full_name }}{{ end }},
+              </p>
+
+              <p style="margin:0 0 20px 0;font-size:14px;line-height:1.6;color:#d1d5db;">
+                An administrator has invited you to access the <strong>ForensiTrack Digital Evidence Management
+                  System</strong>.
+              </p>
+
+              <p style="margin:0 0 20px 0;font-size:14px;line-height:1.6;color:#d1d5db;">
+                Click the button below to accept your invitation and create your personal password. Once your password
+                is set, log in using your email address and new password to activate your account.
+              </p>
+
+              <table role="presentation" cellspacing="0" cellpadding="0" style="margin:24px 0;">
+                <tr>
+                  <td style="border-radius:8px;background-color:#d4af37;">
+                    <a href="{{ .ConfirmationURL }}" target="_blank"
+                      style="display:inline-block;padding:12px 24px;font-size:14px;font-weight:600;color:#0e0f12;text-decoration:none;border-radius:8px;">
+                      Accept Invitation
+                    </a>
+                  </td>
+                </tr>
+              </table>
+
+              <p style="margin:0 0 14px 0;font-size:12px;line-height:1.6;color:#9ca3af;">
+                If the button above does not work, copy and paste this link into your browser:<br />
+                <a href="{{ .ConfirmationURL }}" style="color:#d4af37;word-break:break-all;">{{ .ConfirmationURL }}</a>
+              </p>
+
+              <div
+                style="margin-top:24px;padding:14px 16px;background-color:#111317;border:1px solid #272a33;border-radius:8px;font-size:12px;line-height:1.6;color:#9ca3af;">
+                <strong style="color:#e5e7eb;">Security Notice:</strong><br />
+                &bull; This invitation is single-use and intended solely for the recipient ({{ .Email }}).<br />
+                &bull; This invitation link expires after 1 hour. If your link has expired, contact your ForensiTrack
+                administrator to request a new invitation.<br />
+                &bull; Do not share this invitation link with anyone.<br />
+                &bull; If you did not expect this invitation, do not click the link and contact your ForensiTrack
+                administrator immediately.
+              </div>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+
+</html>

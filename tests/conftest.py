@@ -57,6 +57,7 @@ def admin_user(db_session):
         full_name="Admin Chief",
         role="administrator",
         is_active=True,
+        onboarding_status="completed",
     )
     db_session.add(user)
     db_session.commit()
@@ -65,6 +66,8 @@ def admin_user(db_session):
         "full_name": user.full_name,
         "role": user.role,
         "is_active": user.is_active,
+        "onboarding_status": user.onboarding_status,
+        "aal": "aal2",
     }
 
 
@@ -75,6 +78,7 @@ def investigator_1(db_session):
         full_name="Detective Miller",
         role="investigator",
         is_active=True,
+        onboarding_status="completed",
     )
     db_session.add(user)
     db_session.commit()
@@ -83,6 +87,8 @@ def investigator_1(db_session):
         "full_name": user.full_name,
         "role": user.role,
         "is_active": user.is_active,
+        "onboarding_status": user.onboarding_status,
+        "aal": "aal2",
     }
 
 
@@ -93,6 +99,7 @@ def investigator_2(db_session):
         full_name="Detective Holden",
         role="investigator",
         is_active=True,
+        onboarding_status="completed",
     )
     db_session.add(user)
     db_session.commit()
@@ -101,6 +108,8 @@ def investigator_2(db_session):
         "full_name": user.full_name,
         "role": user.role,
         "is_active": user.is_active,
+        "onboarding_status": user.onboarding_status,
+        "aal": "aal2",
     }
 
 
@@ -111,6 +120,7 @@ def inactive_user(db_session):
         full_name="Suspended Agent",
         role="investigator",
         is_active=False,
+        onboarding_status="completed",
     )
     db_session.add(user)
     db_session.commit()
@@ -119,6 +129,8 @@ def inactive_user(db_session):
         "full_name": user.full_name,
         "role": user.role,
         "is_active": user.is_active,
+        "onboarding_status": user.onboarding_status,
+        "aal": "aal2",
     }
 
 

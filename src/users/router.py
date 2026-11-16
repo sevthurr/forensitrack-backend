@@ -1,10 +1,11 @@
 from uuid import UUID
 from typing import Annotated
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy.orm import Session
 
 from src.auth.dependencies import get_current_user, require_administrator
 from src.database.core import get_db
+from src.rate_limiting import limiter
 from src.users.schemas import (
     UserCreate,
     UserUpdate,
@@ -17,6 +18,8 @@ from src.users.service import (
     list_users,
     get_user_by_id,
     create_user_account,
+    resend_user_invitation,
+    reset_user_mfa,
     update_user,
     update_user_status,
     update_self_profile,
@@ -79,6 +82,28 @@ def create_new_user(
     db: Session = Depends(get_db),
 ):
     return create_user_account(db, user_data, current_admin)
+
+
+@router.post("/{user_id}/resend-invite", response_model=UserResponse)
+@limiter.limit("5/minute")
+def resend_invitation(
+    request: Request,
+    user_id: UUID,
+    current_admin: dict = Depends(require_administrator),
+    db: Session = Depends(get_db),
+):
+    return resend_user_invitation(db, user_id, current_admin)
+
+
+@router.post("/{user_id}/reset-mfa", response_model=UserResponse)
+@limiter.limit("5/minute")
+def admin_reset_user_mfa(
+    request: Request,
+    user_id: UUID,
+    current_admin: dict = Depends(require_administrator),
+    db: Session = Depends(get_db),
+):
+    return reset_user_mfa(db, user_id, current_admin)
 
 
 @router.patch("/{user_id}", response_model=UserResponse)

@@ -94,3 +94,124 @@ def test_investigator_role_access(investigator_client):
 
     res_admin = investigator_client.get("/api/auth/admin-check")
     assert res_admin.status_code == status.HTTP_403_FORBIDDEN
+
+
+def test_aal1_jwt_rejected_and_aal2_allowed_on_protected_endpoints(client, db_session, investigator_1):
+    fake_key = MagicMock()
+    fake_key.key = "secret_test_key_at_least_32_bytes_long"
+    now_ts = int(time.time())
+
+    aal1_token = jwt.encode(
+        {
+            "sub": str(investigator_1["id"]),
+            "iss": "https://example.supabase.co/auth/v1",
+            "aud": "authenticated",
+            "aal": "aal1",
+            "amr": [{"method": "password", "timestamp": now_ts}],
+            "iat": now_ts,
+            "exp": now_ts + 3600,
+        },
+        fake_key.key,
+        algorithm="HS256",
+    )
+
+    aal2_token = jwt.encode(
+        {
+            "sub": str(investigator_1["id"]),
+            "iss": "https://example.supabase.co/auth/v1",
+            "aud": "authenticated",
+            "aal": "aal2",
+            "amr": [{"method": "password", "timestamp": now_ts}, {"method": "totp", "timestamp": now_ts}],
+            "iat": now_ts,
+            "exp": now_ts + 3600,
+        },
+        fake_key.key,
+        algorithm="HS256",
+    )
+
+    with patch("src.core.config.settings.supabase_url", "https://example.supabase.co"):
+        with patch.object(jwks_client, "get_signing_key_from_jwt", return_value=fake_key):
+            # AAL1 can read /api/auth/me to determine MFA routing
+            me_res = client.get("/api/auth/me", headers={"Authorization": f"Bearer {aal1_token}"})
+            assert me_res.status_code == status.HTTP_200_OK
+            assert me_res.json()["aal"] == "aal1"
+
+            # AAL1 is rejected from protected endpoints
+            assert client.get("/api/cases", headers={"Authorization": f"Bearer {aal1_token}"}).status_code == status.HTTP_403_FORBIDDEN
+            assert client.get("/api/dashboard/stats", headers={"Authorization": f"Bearer {aal1_token}"}).status_code == status.HTTP_403_FORBIDDEN
+            assert client.get("/api/users/profile/me", headers={"Authorization": f"Bearer {aal1_token}"}).status_code == status.HTTP_403_FORBIDDEN
+
+            # AAL2 is allowed on protected endpoints
+            assert client.get("/api/cases", headers={"Authorization": f"Bearer {aal2_token}"}).status_code == status.HTTP_200_OK
+
+
+def test_mfa_reset_invalidates_prior_aal2_jwt(client, db_session, investigator_1):
+    from datetime import datetime, timezone
+
+    fake_key = MagicMock()
+    fake_key.key = "secret_test_key_at_least_32_bytes_long"
+    now_ts = int(time.time())
+    pre_reset_ts = now_ts - 60
+    post_reset_ts = now_ts + 5
+
+    prior_aal2_token = jwt.encode(
+        {
+            "sub": str(investigator_1["id"]),
+            "iss": "https://example.supabase.co/auth/v1",
+            "aud": "authenticated",
+            "aal": "aal2",
+            "amr": [{"method": "password", "timestamp": pre_reset_ts}, {"method": "totp", "timestamp": pre_reset_ts}],
+            "iat": pre_reset_ts,
+            "exp": now_ts + 3600,
+        },
+        fake_key.key,
+        algorithm="HS256",
+    )
+
+    # A refreshed token has a NEW iat (> tokens_revoked_before), but pre-reset amr timestamps
+    refreshed_token = jwt.encode(
+        {
+            "sub": str(investigator_1["id"]),
+            "iss": "https://example.supabase.co/auth/v1",
+            "aud": "authenticated",
+            "aal": "aal2",
+            "amr": [{"method": "password", "timestamp": pre_reset_ts}, {"method": "totp", "timestamp": pre_reset_ts}],
+            "iat": post_reset_ts,
+            "exp": now_ts + 3600,
+        },
+        fake_key.key,
+        algorithm="HS256",
+    )
+
+    # A legitimate new session has BOTH iat and amr timestamps >= tokens_revoked_before
+    new_session_token = jwt.encode(
+        {
+            "sub": str(investigator_1["id"]),
+            "iss": "https://example.supabase.co/auth/v1",
+            "aud": "authenticated",
+            "aal": "aal2",
+            "amr": [{"method": "password", "timestamp": post_reset_ts}, {"method": "totp", "timestamp": post_reset_ts + 2}],
+            "iat": post_reset_ts + 2,
+            "exp": now_ts + 3600,
+        },
+        fake_key.key,
+        algorithm="HS256",
+    )
+
+    # Simulate MFA reset occurring at now_ts
+    db_user = db_session.get(Profile, investigator_1["id"])
+    db_user.tokens_revoked_before = datetime.fromtimestamp(now_ts, tz=timezone.utc).replace(tzinfo=None)
+    db_session.commit()
+
+    with patch("src.core.config.settings.supabase_url", "https://example.supabase.co"):
+        with patch.object(jwks_client, "get_signing_key_from_jwt", return_value=fake_key):
+            res_old = client.get("/api/cases", headers={"Authorization": f"Bearer {prior_aal2_token}"})
+            assert res_old.status_code == status.HTTP_401_UNAUTHORIZED
+            assert "invalidated" in res_old.json()["detail"].lower()
+
+            res_refreshed = client.get("/api/cases", headers={"Authorization": f"Bearer {refreshed_token}"})
+            assert res_refreshed.status_code == status.HTTP_401_UNAUTHORIZED
+            assert "invalidated" in res_refreshed.json()["detail"].lower()
+
+            res_new = client.get("/api/cases", headers={"Authorization": f"Bearer {new_session_token}"})
+            assert res_new.status_code == status.HTTP_200_OK

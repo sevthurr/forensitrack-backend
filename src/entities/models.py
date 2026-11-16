@@ -28,6 +28,11 @@ class Profile(Base):
     full_name = Column(Text, nullable=False)
     role = Column(Text, nullable=False, default="investigator")
     is_active = Column(Boolean, nullable=False, default=True)
+    onboarding_status = Column(Text, nullable=False, default="invited")
+    invited_at = Column(DateTime, nullable=True)
+    password_set_at = Column(DateTime, nullable=True)
+    onboarding_completed_at = Column(DateTime, nullable=True)
+    tokens_revoked_before = Column(DateTime, nullable=True)
     created_at = Column(DateTime, nullable=False, default=utc_now)
     updated_at = Column(DateTime, nullable=False, default=utc_now, onupdate=utc_now)
 

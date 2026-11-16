@@ -6,7 +6,6 @@ from pydantic import BaseModel, EmailStr, Field, ConfigDict
 
 class UserCreate(BaseModel):
     email: EmailStr
-    password: str | None = Field(default=None, min_length=8, max_length=128)
     full_name: str = Field(min_length=2, max_length=150)
     role: Literal["administrator", "investigator"] = "investigator"
 
@@ -31,6 +30,10 @@ class UserResponse(BaseModel):
     email: str | None = None
     role: str
     is_active: bool
+    onboarding_status: Literal["invited", "password_set", "completed"] = "completed"
+    invited_at: datetime | None = None
+    password_set_at: datetime | None = None
+    onboarding_completed_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
 
