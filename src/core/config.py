@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     supabase_publishable_key: str
     supabase_service_role_key: str | None = None
     supabase_storage_bucket: str = "evidence"
+    supabase_archive_bucket: str = "evidence-archive"
 
     cors_origins: str = "http://localhost:5173,http://localhost:3000,http://127.0.0.1:5173,http://127.0.0.1:3000"
     frontend_url: str = "http://localhost:5173"
@@ -23,6 +24,17 @@ class Settings(BaseSettings):
 
     def get_cors_origins_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    def validate_production_settings(self) -> None:
+        origins = self.get_cors_origins_list()
+        if "*" in origins:
+            raise ValueError(
+                "CORS_ORIGINS cannot contain wildcard '*' when credentialed requests are enabled."
+            )
+        if self.app_env.strip().lower() == "production" and not origins:
+            raise ValueError(
+                "CORS_ORIGINS must specify at least one explicit frontend origin in production."
+            )
 
     def get_invite_redirect_url(self) -> str:
         if self.invite_redirect_url and self.invite_redirect_url.strip():

@@ -55,6 +55,7 @@ class CaseResponse(BaseModel):
     status: str
     created_by: UUID
     investigator_id: UUID | None = None
+    assigned_investigators: list[AssignedInvestigatorResponse] = []
     created_at: datetime
     updated_at: datetime
 
@@ -62,7 +63,7 @@ class CaseResponse(BaseModel):
 
 
 class CaseDetailResponse(CaseResponse):
-    assigned_investigators: list[AssignedInvestigatorResponse] = []
+    pass
 
 
 class CaseListResponse(BaseModel):

@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 import uuid
 from sqlalchemy import (
     Column,
+    Integer,
     String,
     Text,
     Boolean,
@@ -64,6 +65,18 @@ class Case(Base):
     def investigator_id(self) -> uuid.UUID | None:
         return self.assignments[0].investigator_id if self.assignments else None
 
+    @property
+    def assigned_investigators(self) -> list[dict]:
+        return [
+            {
+                "investigator_id": a.investigator_id,
+                "full_name": a.investigator.full_name if a.investigator else "",
+                "assigned_by": a.assigned_by,
+                "assigned_at": a.assigned_at,
+            }
+            for a in sorted(self.assignments, key=lambda x: x.assigned_at)
+        ]
+
 
 class CaseAssignment(Base):
     __tablename__ = "case_assignments"
@@ -89,6 +102,8 @@ class Evidence(Base):
     file_type = Column(Text, nullable=True)
     file_size = Column(BigInteger, nullable=False)
     storage_path = Column(Text, unique=True, nullable=False)
+    archive_storage_path = Column(Text, unique=True, nullable=True)
+    active_storage_path = Column(Text, nullable=True)
     sha256_hash = Column(Text, nullable=False)
     source_description = Column(Text, nullable=True)
     collected_by = Column(PG_UUID(as_uuid=True), ForeignKey("profiles.id"), nullable=False)
@@ -104,6 +119,7 @@ class Evidence(Base):
     custodian = relationship("Profile", foreign_keys=[current_custodian])
     custody_transfers = relationship("CustodyTransfer", back_populates="evidence", cascade="all, delete-orphan")
     verifications = relationship("VerificationHistory", back_populates="evidence", cascade="all, delete-orphan")
+    recoveries = relationship("EvidenceRecovery", back_populates="evidence", cascade="all, delete-orphan")
 
 
 class CustodyTransfer(Base):
@@ -111,7 +127,8 @@ class CustodyTransfer(Base):
 
     id = Column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     evidence_id = Column(PG_UUID(as_uuid=True), ForeignKey("evidence.id"), nullable=False)
-    from_custodian = Column(PG_UUID(as_uuid=True), ForeignKey("profiles.id"), nullable=False)
+    event_type = Column(Text, nullable=False, default="TRANSFER")
+    from_custodian = Column(PG_UUID(as_uuid=True), ForeignKey("profiles.id"), nullable=True)
     to_custodian = Column(PG_UUID(as_uuid=True), ForeignKey("profiles.id"), nullable=False)
     transfer_reason = Column(Text, nullable=False)
     transferred_by = Column(PG_UUID(as_uuid=True), ForeignKey("profiles.id"), nullable=False)
@@ -140,6 +157,28 @@ class VerificationHistory(Base):
     verifier = relationship("Profile", foreign_keys=[verified_by])
 
 
+class EvidenceRecovery(Base):
+    __tablename__ = "evidence_recoveries"
+
+    id = Column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    evidence_id = Column(PG_UUID(as_uuid=True), ForeignKey("evidence.id"), nullable=False, index=True)
+    recovery_method = Column(Text, nullable=False)  # 'protected_backup' or 'local_original'
+    recovery_reason = Column(Text, nullable=False)
+    registered_sha256 = Column(Text, nullable=False)
+    recovered_sha256 = Column(Text, nullable=False)
+    previous_storage_path = Column(Text, nullable=False)
+    new_storage_path = Column(Text, nullable=False)
+    preserved_altered_path = Column(Text, nullable=True)
+    altered_sha256 = Column(Text, nullable=True)
+    previous_object_status = Column(Text, nullable=False)
+    recovered_by = Column(PG_UUID(as_uuid=True), ForeignKey("profiles.id"), nullable=False)
+    recovered_at = Column(DateTime, nullable=False, default=utc_now)
+
+    # Relationships
+    evidence = relationship("Evidence", back_populates="recoveries")
+    actor = relationship("Profile", foreign_keys=[recovered_by])
+
+
 class CaseNote(Base):
     __tablename__ = "case_notes"
 
@@ -164,6 +203,18 @@ class AuditLog(Base):
     entity_id = Column(PG_UUID(as_uuid=True), nullable=True)
     details = Column(JSON, nullable=False, default=dict)
     created_at = Column(DateTime, nullable=False, default=utc_now, index=True)
+    sequence_number = Column(BigInteger, unique=True, nullable=True, index=True)
+    prev_hash = Column(Text, nullable=True)
+    entry_hash = Column(Text, nullable=True)
 
     # Relationships
     actor = relationship("Profile", foreign_keys=[actor_id])
+
+
+class AuditChainMetadata(Base):
+    __tablename__ = "audit_chain_metadata"
+
+    id = Column(Integer, primary_key=True, default=1)
+    hash_version = Column(Text, nullable=False, default="sha256-v1")
+    legacy_unchained_baseline = Column(BigInteger, nullable=False, default=0)
+    initialized_at = Column(DateTime, nullable=False, default=utc_now)

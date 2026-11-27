@@ -1,11 +1,22 @@
 import time
 import uuid
 import jwt
+from cryptography.hazmat.primitives.asymmetric import ec
 from unittest.mock import MagicMock, patch
 from fastapi import status
 
 from src.auth.dependencies import get_current_user, jwks_client
 from src.entities.models import Profile
+
+_TEST_EC_PRIVATE_KEY = ec.generate_private_key(ec.SECP256R1())
+_TEST_EC_PUBLIC_KEY = _TEST_EC_PRIVATE_KEY.public_key()
+_OTHER_EC_PRIVATE_KEY = ec.generate_private_key(ec.SECP256R1())
+
+
+def _fake_es256_signing_key():
+    fake_key = MagicMock()
+    fake_key.key = _TEST_EC_PUBLIC_KEY
+    return fake_key
 
 
 def test_missing_auth_header(client):
@@ -19,29 +30,25 @@ def test_invalid_auth_token_format(client):
 
 
 def test_expired_auth_token(client, db_session):
-    # Mocking signing key
-    fake_key = MagicMock()
-    fake_key.key = "secret_test_key"
-
+    fake_key = _fake_es256_signing_key()
     user_id = str(uuid.uuid4())
-    # Create expired token
     payload = {
         "sub": user_id,
         "iss": "https://example.supabase.co/auth/v1",
         "aud": "authenticated",
         "exp": int(time.time()) - 3600,
     }
-    expired_token = jwt.encode(payload, "secret_test_key", algorithm="HS256")
+    expired_token = jwt.encode(payload, _TEST_EC_PRIVATE_KEY, algorithm="ES256")
 
-    with patch.object(jwks_client, "get_signing_key_from_jwt", return_value=fake_key):
-        res = client.get("/api/auth/me", headers={"Authorization": f"Bearer {expired_token}"})
-        assert res.status_code == status.HTTP_401_UNAUTHORIZED
-        assert "Invalid or expired" in res.json()["detail"]
+    with patch("src.core.config.settings.supabase_url", "https://example.supabase.co"):
+        with patch.object(jwks_client, "get_signing_key_from_jwt", return_value=fake_key):
+            res = client.get("/api/auth/me", headers={"Authorization": f"Bearer {expired_token}"})
+            assert res.status_code == status.HTTP_401_UNAUTHORIZED
+            assert "Invalid or expired" in res.json()["detail"]
 
 
 def test_missing_profile_in_db(client, db_session):
-    fake_key = MagicMock()
-    fake_key.key = "secret_test_key"
+    fake_key = _fake_es256_signing_key()
     user_id = str(uuid.uuid4())
 
     payload = {
@@ -50,7 +57,7 @@ def test_missing_profile_in_db(client, db_session):
         "aud": "authenticated",
         "exp": int(time.time()) + 3600,
     }
-    valid_token = jwt.encode(payload, "secret_test_key", algorithm="HS256")
+    valid_token = jwt.encode(payload, _TEST_EC_PRIVATE_KEY, algorithm="ES256")
 
     with patch("src.core.config.settings.supabase_url", "https://example.supabase.co"):
         with patch.object(jwks_client, "get_signing_key_from_jwt", return_value=fake_key):
@@ -60,8 +67,7 @@ def test_missing_profile_in_db(client, db_session):
 
 
 def test_inactive_user_token(client, db_session, inactive_user):
-    fake_key = MagicMock()
-    fake_key.key = "secret_test_key"
+    fake_key = _fake_es256_signing_key()
 
     payload = {
         "sub": str(inactive_user["id"]),
@@ -69,7 +75,7 @@ def test_inactive_user_token(client, db_session, inactive_user):
         "aud": "authenticated",
         "exp": int(time.time()) + 3600,
     }
-    valid_token = jwt.encode(payload, "secret_test_key", algorithm="HS256")
+    valid_token = jwt.encode(payload, _TEST_EC_PRIVATE_KEY, algorithm="ES256")
 
     with patch("src.core.config.settings.supabase_url", "https://example.supabase.co"):
         with patch.object(jwks_client, "get_signing_key_from_jwt", return_value=fake_key):
@@ -97,8 +103,7 @@ def test_investigator_role_access(investigator_client):
 
 
 def test_aal1_jwt_rejected_and_aal2_allowed_on_protected_endpoints(client, db_session, investigator_1):
-    fake_key = MagicMock()
-    fake_key.key = "secret_test_key_at_least_32_bytes_long"
+    fake_key = _fake_es256_signing_key()
     now_ts = int(time.time())
 
     aal1_token = jwt.encode(
@@ -111,8 +116,8 @@ def test_aal1_jwt_rejected_and_aal2_allowed_on_protected_endpoints(client, db_se
             "iat": now_ts,
             "exp": now_ts + 3600,
         },
-        fake_key.key,
-        algorithm="HS256",
+        _TEST_EC_PRIVATE_KEY,
+        algorithm="ES256",
     )
 
     aal2_token = jwt.encode(
@@ -125,8 +130,8 @@ def test_aal1_jwt_rejected_and_aal2_allowed_on_protected_endpoints(client, db_se
             "iat": now_ts,
             "exp": now_ts + 3600,
         },
-        fake_key.key,
-        algorithm="HS256",
+        _TEST_EC_PRIVATE_KEY,
+        algorithm="ES256",
     )
 
     with patch("src.core.config.settings.supabase_url", "https://example.supabase.co"):
@@ -148,8 +153,7 @@ def test_aal1_jwt_rejected_and_aal2_allowed_on_protected_endpoints(client, db_se
 def test_mfa_reset_invalidates_prior_aal2_jwt(client, db_session, investigator_1):
     from datetime import datetime, timezone
 
-    fake_key = MagicMock()
-    fake_key.key = "secret_test_key_at_least_32_bytes_long"
+    fake_key = _fake_es256_signing_key()
     now_ts = int(time.time())
     pre_reset_ts = now_ts - 60
     post_reset_ts = now_ts + 5
@@ -164,8 +168,8 @@ def test_mfa_reset_invalidates_prior_aal2_jwt(client, db_session, investigator_1
             "iat": pre_reset_ts,
             "exp": now_ts + 3600,
         },
-        fake_key.key,
-        algorithm="HS256",
+        _TEST_EC_PRIVATE_KEY,
+        algorithm="ES256",
     )
 
     # A refreshed token has a NEW iat (> tokens_revoked_before), but pre-reset amr timestamps
@@ -179,8 +183,8 @@ def test_mfa_reset_invalidates_prior_aal2_jwt(client, db_session, investigator_1
             "iat": post_reset_ts,
             "exp": now_ts + 3600,
         },
-        fake_key.key,
-        algorithm="HS256",
+        _TEST_EC_PRIVATE_KEY,
+        algorithm="ES256",
     )
 
     # A legitimate new session has BOTH iat and amr timestamps >= tokens_revoked_before
@@ -194,8 +198,8 @@ def test_mfa_reset_invalidates_prior_aal2_jwt(client, db_session, investigator_1
             "iat": post_reset_ts + 2,
             "exp": now_ts + 3600,
         },
-        fake_key.key,
-        algorithm="HS256",
+        _TEST_EC_PRIVATE_KEY,
+        algorithm="ES256",
     )
 
     # Simulate MFA reset occurring at now_ts
@@ -215,3 +219,53 @@ def test_mfa_reset_invalidates_prior_aal2_jwt(client, db_session, investigator_1
 
             res_new = client.get("/api/cases", headers={"Authorization": f"Bearer {new_session_token}"})
             assert res_new.status_code == status.HTTP_200_OK
+
+
+def test_wrong_signature_and_unsupported_hs256_algorithm_rejected(client, db_session, investigator_1):
+    fake_key = _fake_es256_signing_key()
+    now_ts = int(time.time())
+    base_claims = {
+        "sub": str(investigator_1["id"]),
+        "iss": "https://example.supabase.co/auth/v1",
+        "aud": "authenticated",
+        "aal": "aal2",
+        "iat": now_ts,
+        "exp": now_ts + 3600,
+    }
+
+    wrong_sig_token = jwt.encode(base_claims, _OTHER_EC_PRIVATE_KEY, algorithm="ES256")
+    hs256_token = jwt.encode(base_claims, "symmetric_secret_should_not_work_32b", algorithm="HS256")
+
+    with patch("src.core.config.settings.supabase_url", "https://example.supabase.co"):
+        with patch.object(jwks_client, "get_signing_key_from_jwt", return_value=fake_key):
+            res_bad_sig = client.get("/api/auth/me", headers={"Authorization": f"Bearer {wrong_sig_token}"})
+            assert res_bad_sig.status_code == status.HTTP_401_UNAUTHORIZED
+
+            res_hs256 = client.get("/api/auth/me", headers={"Authorization": f"Bearer {hs256_token}"})
+            assert res_hs256.status_code == status.HTTP_401_UNAUTHORIZED
+
+
+def test_production_config_validation_rejects_wildcard_or_empty_cors():
+    import pytest
+    from src.core.config import Settings
+
+    base_kwargs = {
+        "database_url": "postgresql+psycopg://forensitrack_app:pw@localhost:5432/postgres",
+        "supabase_url": "https://example.supabase.co",
+        "supabase_publishable_key": "anon",
+    }
+
+    # Wildcard rejected in any environment
+    with pytest.raises(ValueError, match="wildcard"):
+        Settings(**base_kwargs, app_env="development", cors_origins="*").validate_production_settings()
+
+    # Empty CORS_ORIGINS rejected in production
+    with pytest.raises(ValueError, match="explicit frontend origin"):
+        Settings(**base_kwargs, app_env="production", cors_origins="").validate_production_settings()
+
+    # Explicit origin passes in production
+    Settings(
+        **base_kwargs,
+        app_env="production",
+        cors_origins="https://forensitrack.vercel.app",
+    ).validate_production_settings()

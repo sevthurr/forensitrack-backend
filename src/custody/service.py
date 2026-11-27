@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session, aliased
 
 from src.entities.models import Evidence, CustodyTransfer, Profile, Case, CaseAssignment
 from src.audit.service import record_audit
-from src.cases.service import get_case
+from src.cases.service import ensure_case_open, get_case
 from src.evidence.service import get_evidence
 from src.custody.schemas import CustodyTransferCreate
 
@@ -20,10 +20,10 @@ def transfer_custody(
     to_custodian_id = transfer_data.to_custodian
     transfer_reason = transfer_data.transfer_reason.strip()
 
-    # 1. Row Lock on Evidence to prevent concurrent conflicting transfers
-    ev = db.execute(
-        select(Evidence).where(Evidence.id == evidence_id).with_for_update()
-    ).scalar_one_or_none()
+    # 1. Fetch evidence metadata (PostgreSQL row locking FOR UPDATE is performed
+    # inside SECURITY DEFINER public.transfer_evidence_custody, because
+    # forensitrack_app lacks UPDATE privilege on public.evidence)
+    ev = db.get(Evidence, evidence_id)
 
     if not ev:
         raise HTTPException(
@@ -31,8 +31,9 @@ def transfer_custody(
             detail="Evidence not found",
         )
 
-    # 2. Case access authorization
-    get_case(db, ev.case_id, current_user)
+    # 2. Case access authorization and closed-case check
+    case = get_case(db, ev.case_id, current_user)
+    ensure_case_open(case)
 
     # 3. Role and custodian authorization:
     # Investigators can ONLY transfer evidence if they are the current custodian!
@@ -130,6 +131,7 @@ def transfer_custody(
         try:
             transfer_record = CustodyTransfer(
                 evidence_id=evidence_id,
+                event_type="TRANSFER",
                 from_custodian=from_custodian_id,
                 to_custodian=to_custodian_id,
                 transfer_reason=transfer_reason,
@@ -162,11 +164,13 @@ def transfer_custody(
 
     from_user = db.get(Profile, from_custodian_id)
     by_user = db.get(Profile, current_user["id"])
+    collector = db.get(Profile, ev.collected_by)
 
     return {
         "id": transfer_record.id,
         "evidence_id": evidence_id,
         "evidence_number": ev.evidence_number,
+        "event_type": getattr(transfer_record, "event_type", "TRANSFER"),
         "from_custodian": from_custodian_id,
         "from_custodian_name": from_user.full_name if from_user else None,
         "to_custodian": to_custodian_id,
@@ -175,6 +179,9 @@ def transfer_custody(
         "transferred_by": current_user["id"],
         "transferred_by_name": by_user.full_name if by_user else None,
         "transferred_at": transfer_record.transferred_at,
+        "collected_at": ev.collected_at,
+        "collected_by": ev.collected_by,
+        "collected_by_name": collector.full_name if collector else None,
     }
 
 
@@ -193,6 +200,7 @@ def get_evidence_custody_history(
         select(
             CustodyTransfer.id,
             CustodyTransfer.evidence_id,
+            CustodyTransfer.event_type,
             CustodyTransfer.from_custodian,
             FromProfile.full_name.label("from_custodian_name"),
             CustodyTransfer.to_custodian,
@@ -202,17 +210,22 @@ def get_evidence_custody_history(
             ByProfile.full_name.label("transferred_by_name"),
             CustodyTransfer.transferred_at,
         )
-        .join(FromProfile, CustodyTransfer.from_custodian == FromProfile.id)
+        .outerjoin(FromProfile, CustodyTransfer.from_custodian == FromProfile.id)
         .join(ToProfile, CustodyTransfer.to_custodian == ToProfile.id)
         .join(ByProfile, CustodyTransfer.transferred_by == ByProfile.id)
         .where(CustodyTransfer.evidence_id == evidence_id)
         .order_by(desc(CustodyTransfer.transferred_at))
     ).mappings().all()
 
+    collector = db.get(Profile, ev.collected_by)
+    collector_name = collector.full_name if collector else None
     items = []
     for r in rows:
         d = dict(r)
         d["evidence_number"] = ev.evidence_number
+        d["collected_at"] = ev.collected_at
+        d["collected_by"] = ev.collected_by
+        d["collected_by_name"] = collector_name
         items.append(d)
 
     return items
@@ -228,12 +241,17 @@ def get_case_custody_history(
     FromProfile = aliased(Profile)
     ToProfile = aliased(Profile)
     ByProfile = aliased(Profile)
+    CollectorProfile = aliased(Profile)
 
     rows = db.execute(
         select(
             CustodyTransfer.id,
             CustodyTransfer.evidence_id,
             Evidence.evidence_number,
+            Evidence.collected_at,
+            Evidence.collected_by,
+            CollectorProfile.full_name.label("collected_by_name"),
+            CustodyTransfer.event_type,
             CustodyTransfer.from_custodian,
             FromProfile.full_name.label("from_custodian_name"),
             CustodyTransfer.to_custodian,
@@ -244,11 +262,45 @@ def get_case_custody_history(
             CustodyTransfer.transferred_at,
         )
         .join(Evidence, CustodyTransfer.evidence_id == Evidence.id)
-        .join(FromProfile, CustodyTransfer.from_custodian == FromProfile.id)
+        .join(CollectorProfile, Evidence.collected_by == CollectorProfile.id)
+        .outerjoin(FromProfile, CustodyTransfer.from_custodian == FromProfile.id)
         .join(ToProfile, CustodyTransfer.to_custodian == ToProfile.id)
         .join(ByProfile, CustodyTransfer.transferred_by == ByProfile.id)
         .where(Evidence.case_id == case_id)
         .order_by(desc(CustodyTransfer.transferred_at))
+    ).mappings().all()
+
+    return [dict(r) for r in rows]
+
+
+def get_eligible_custody_recipients(
+    db: Session,
+    evidence_id: UUID,
+    current_user: dict,
+) -> list[dict]:
+    """
+    Returns active Administrators and active Investigators assigned to the
+    evidence's case, excluding the current custodian.
+    """
+    ev = get_evidence(db, evidence_id, current_user)
+
+    assigned_inv_ids = select(CaseAssignment.investigator_id).where(
+        CaseAssignment.case_id == ev.case_id
+    )
+
+    rows = db.execute(
+        select(
+            Profile.id,
+            Profile.full_name,
+            Profile.role,
+        )
+        .where(
+            Profile.is_active.is_(True),
+            Profile.id != ev.current_custodian,
+            (Profile.role == "administrator")
+            | ((Profile.role == "investigator") & Profile.id.in_(assigned_inv_ids)),
+        )
+        .order_by(Profile.full_name.asc())
     ).mappings().all()
 
     return [dict(r) for r in rows]

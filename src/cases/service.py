@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from uuid import UUID
 from fastapi import HTTPException, status
-from sqlalchemy import select, func, or_, desc
+from sqlalchemy import select, func, or_, desc, update
 from sqlalchemy.orm import Session, selectinload
 from sqlalchemy.exc import IntegrityError
 
@@ -56,7 +56,9 @@ def list_cases(
     skip: int = 0,
     limit: int = 50,
 ) -> tuple[int, list[Case]]:
-    query = select(Case).options(selectinload(Case.assignments))
+    query = select(Case).options(
+        selectinload(Case.assignments).selectinload(CaseAssignment.investigator)
+    )
 
     # Scoping: Investigators only see assigned cases
     if current_user.get("role") != "administrator":
@@ -142,6 +144,17 @@ def get_case_detail(db: Session, case_id: UUID, current_user: dict) -> dict:
     return case_dict
 
 
+CLOSED_CASE_DETAIL = "Case is closed. Reopen the case before making changes."
+
+
+def ensure_case_open(case: Case) -> None:
+    if (case.status or "").lower() == "closed":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=CLOSED_CASE_DETAIL,
+        )
+
+
 def update_case(
     db: Session,
     case_id: UUID,
@@ -154,6 +167,7 @@ def update_case(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Case not found",
         )
+    ensure_case_open(case)
 
     changes = {}
     if update_data.title is not None and update_data.title.strip() != case.title:
@@ -182,6 +196,36 @@ def update_case(
     return case
 
 
+def transition_case_to_in_progress_if_open(
+    db: Session,
+    case_id: UUID,
+    actor_id: UUID,
+    trigger: str,
+) -> bool:
+    """Atomically transition a case from 'open' to 'in_progress' on first investigative activity."""
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    result = db.execute(
+        update(Case)
+        .where(Case.id == case_id, Case.status == "open")
+        .values(status="in_progress", updated_at=now)
+    )
+    if (result.rowcount or 0) > 0:
+        record_audit(
+            db=db,
+            actor_id=actor_id,
+            action="CASE_STATUS_CHANGED",
+            entity_type="CASE",
+            entity_id=case_id,
+            details={
+                "old_status": "open",
+                "new_status": "in_progress",
+                "trigger": trigger,
+            },
+        )
+        return True
+    return False
+
+
 def update_case_status(
     db: Session,
     case_id: UUID,
@@ -196,17 +240,16 @@ def update_case_status(
         )
 
     if current_admin.get("role") != "administrator":
-        is_assigned = db.scalar(
-            select(func.count()).select_from(CaseAssignment).where(
-                CaseAssignment.case_id == case_id,
-                CaseAssignment.investigator_id == current_admin["id"],
-            )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only administrators can change case status",
         )
-        if not (is_assigned and case.status == "open" and status_data.status == "in_progress"):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Only administrators can change case status, except assigned investigators starting an open case",
-            )
+
+    if status_data.status == "open" and case.status != "open":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cases cannot be manually reverted to Open. Reopening a closed case sets its status to In Progress.",
+        )
 
     if case.status != status_data.status:
         old_status = case.status
@@ -239,6 +282,7 @@ def assign_investigator(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Case not found",
         )
+    ensure_case_open(case)
 
     investigator = db.get(Profile, investigator_id)
     if not investigator or not investigator.is_active:
@@ -307,6 +351,7 @@ def unassign_investigator(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Case not found",
         )
+    ensure_case_open(case)
 
     assignment = db.execute(
         select(CaseAssignment).where(
@@ -361,26 +406,41 @@ def add_case_note(
     note_data: CaseNoteCreate,
     current_user: dict,
 ) -> CaseNote:
-    # Ensure authorization
-    get_case(db, case_id, current_user)
+    # Ensure authorization and case is open
+    case = get_case(db, case_id, current_user)
+    ensure_case_open(case)
 
     note = CaseNote(
         case_id=case_id,
         author_id=current_user["id"],
         content=note_data.content.strip(),
     )
-    db.add(note)
-    record_audit(
-        db=db,
-        actor_id=current_user["id"],
-        action="CASE_NOTE_ADDED",
-        entity_type="CASE",
-        entity_id=case_id,
-        details={"note_id": str(note.id)},
-    )
-    db.commit()
-    db.refresh(note)
-    return note
+    try:
+        db.add(note)
+        db.flush()
+        record_audit(
+            db=db,
+            actor_id=current_user["id"],
+            action="CASE_NOTE_ADDED",
+            entity_type="CASE",
+            entity_id=case_id,
+            details={
+                "note_id": str(note.id),
+                "case_id": str(case_id),
+            },
+        )
+        transition_case_to_in_progress_if_open(
+            db=db,
+            case_id=case_id,
+            actor_id=current_user["id"],
+            trigger="case_note_added",
+        )
+        db.commit()
+        db.refresh(note)
+        return note
+    except Exception:
+        db.rollback()
+        raise
 
 
 def list_case_notes(

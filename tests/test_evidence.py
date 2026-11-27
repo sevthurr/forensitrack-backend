@@ -10,8 +10,9 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from src.entities.models import Evidence
 
 
-def test_register_evidence_success(admin_client, investigator_1):
+def test_register_evidence_success(admin_client, admin_user, investigator_1):
     case = admin_client.post("/api/cases", json={"case_number": "EVCASE-001", "title": "Evidence Test Case"}).json()
+    admin_client.post(f"/api/cases/{case['id']}/assignments", json={"investigator_id": str(investigator_1["id"])})
 
     file_content = b"CRITICAL FORENSIC EVIDENCE DISK DUMP CONTENT"
     expected_hash = hashlib.sha256(file_content).hexdigest()
@@ -33,11 +34,13 @@ def test_register_evidence_success(admin_client, investigator_1):
     assert data["evidence_number"] == "EV-2026-001"
     assert data["sha256_hash"] == expected_hash
     assert data["file_size"] == len(file_content)
-    assert data["current_custodian"] == str(investigator_1["id"])
+    assert data["collected_by"] == str(investigator_1["id"])
+    assert data["current_custodian"] == str(admin_user["id"])
 
 
 def test_register_evidence_empty_file(admin_client, investigator_1):
     case = admin_client.post("/api/cases", json={"case_number": "EMPTY-001", "title": "Empty File Case"}).json()
+    admin_client.post(f"/api/cases/{case['id']}/assignments", json={"investigator_id": str(investigator_1["id"])})
 
     form_data = {
         "case_id": case["id"],
@@ -72,6 +75,7 @@ def test_register_evidence_unassigned_investigator(client, as_user, admin_user, 
 
 def test_download_and_preview_evidence(admin_client, investigator_1):
     case = admin_client.post("/api/cases", json={"case_number": "DLCASE-001", "title": "Download Preview Case"}).json()
+    admin_client.post(f"/api/cases/{case['id']}/assignments", json={"investigator_id": str(investigator_1["id"])})
     pdf_content = b"%PDF-1.4 Mock PDF Content"
     expected_hash = hashlib.sha256(pdf_content).hexdigest()
 

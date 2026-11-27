@@ -393,6 +393,7 @@ def pg_test_env():
     with engine.connect() as conn:
         try:
             conn.execute(text("RESET ROLE;"))
+
             conn.execute(text(f"DROP SCHEMA IF EXISTS {schema_name} CASCADE;"))
             conn.execute(text(f"REVOKE {app_role_name} FROM postgres;"))
             conn.execute(text(f"DROP ROLE IF EXISTS {app_role_name};"))
@@ -416,6 +417,7 @@ def seed_data(pg_test_env):
 
     with engine.connect() as conn:
         conn.execute(text("RESET ROLE;"))
+
         conn.execute(text(f"SET search_path TO {schema}, public;"))
 
         # Seed initial records as table owner
@@ -493,6 +495,7 @@ def test_pg_direct_update_blocked_by_privileges(seed_data):
         conn.execute(text("RESET ROLE;"))
 
 
+
 def test_pg_direct_delete_blocked_by_privileges(seed_data):
     """
     Direct DELETE on evidence table by restricted forensitrack_app role
@@ -514,6 +517,7 @@ def test_pg_direct_delete_blocked_by_privileges(seed_data):
         assert "permission denied for table evidence" in str(exc_info.value).lower()
         conn.rollback()
         conn.execute(text("RESET ROLE;"))
+
 
 
 def test_pg_direct_insert_custody_transfers_blocked_by_privileges(seed_data):
@@ -548,6 +552,7 @@ def test_pg_direct_insert_custody_transfers_blocked_by_privileges(seed_data):
         conn.execute(text("RESET ROLE;"))
 
 
+
 def test_pg_forged_custody_transfer_audit_blocked_by_trigger(seed_data):
     """
     Direct INSERT of action 'CUSTODY_TRANSFER' into audit_logs by restricted forensitrack_app role
@@ -576,6 +581,7 @@ def test_pg_forged_custody_transfer_audit_blocked_by_trigger(seed_data):
         assert "Direct insertion of CUSTODY_TRANSFER audit events is prohibited" in str(exc_info.value)
         conn.rollback()
         conn.execute(text("RESET ROLE;"))
+
 
 
 def test_pg_legitimate_audit_allowed_for_restricted_role(seed_data):
@@ -607,6 +613,7 @@ def test_pg_legitimate_audit_allowed_for_restricted_role(seed_data):
         conn.execute(text("RESET ROLE;"))
 
 
+
 def test_pg_audit_logs_mutation_blocked(seed_data):
     """
     Audit log records cannot be updated or deleted by any role.
@@ -625,6 +632,7 @@ def test_pg_audit_logs_mutation_blocked(seed_data):
 
         # Switch to table owner: trigger prevents UPDATE/DELETE
         conn.execute(text("RESET ROLE;"))
+
         with pytest.raises(DBAPIError) as exc_info:
             conn.execute(text(f"DELETE FROM {schema}.audit_logs;"))
             conn.commit()
@@ -641,7 +649,8 @@ def test_pg_evidence_fields_strictly_immutable_by_trigger(seed_data):
     evidence_id = seed_data["evidence_id"]
 
     with engine.connect() as conn:
-        conn.execute(text("RESET ROLE;"))  # run as table owner
+        conn.execute(text("RESET ROLE;"))
+  # run as table owner
 
         with pytest.raises(DBAPIError) as exc_info:
             conn.execute(text(f"""
@@ -710,6 +719,7 @@ def test_pg_valid_atomic_custody_transfer_as_restricted_role(seed_data):
         conn.execute(text("RESET ROLE;"))
 
 
+
 def test_pg_unassigned_target_investigator_rejected_as_restricted_role(seed_data):
     """
     Restricted role attempting transfer to an unassigned investigator is rejected
@@ -738,6 +748,7 @@ def test_pg_unassigned_target_investigator_rejected_as_restricted_role(seed_data
         assert "Target investigator is not assigned to this investigation case" in str(exc_info.value)
         conn.rollback()
         conn.execute(text("RESET ROLE;"))
+
 
 
 def test_pg_unauthorized_actor_transfer_rejected_as_restricted_role(seed_data):
@@ -769,6 +780,7 @@ def test_pg_unauthorized_actor_transfer_rejected_as_restricted_role(seed_data):
         conn.execute(text("RESET ROLE;"))
 
 
+
 def test_pg_inactive_actor_rejected_as_restricted_role(seed_data):
     """
     Restricted role executing transfer by an inactive actor is rejected.
@@ -798,6 +810,7 @@ def test_pg_inactive_actor_rejected_as_restricted_role(seed_data):
         conn.execute(text("RESET ROLE;"))
 
 
+
 def test_pg_rls_effective_backend_access_for_app_role(seed_data):
     """
     Proves that the restricted application role has effective read access through
@@ -822,6 +835,7 @@ def test_pg_rls_effective_backend_access_for_app_role(seed_data):
         conn.execute(text("RESET ROLE;"))
 
 
+
 def test_pg_rls_blocks_role_without_policies(seed_data):
     """
     Proves that an unprivileged role with table SELECT grants but NO RLS policies
@@ -834,6 +848,7 @@ def test_pg_rls_blocks_role_without_policies(seed_data):
 
     with engine.connect() as conn:
         conn.execute(text("RESET ROLE;"))
+
         conn.execute(text(f"CREATE ROLE {unauth_role} WITH NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;"))
         conn.execute(text(f"GRANT {unauth_role} TO postgres;"))
         conn.execute(text(f"GRANT USAGE ON SCHEMA {schema} TO {unauth_role};"))
@@ -847,9 +862,641 @@ def test_pg_rls_blocks_role_without_policies(seed_data):
             assert len(rows) == 0
         finally:
             conn.execute(text("RESET ROLE;"))
+
             conn.execute(text(f"REVOKE ALL ON ALL TABLES IN SCHEMA {schema} FROM {unauth_role};"))
             conn.execute(text(f"REVOKE USAGE ON SCHEMA {schema} FROM {unauth_role};"))
             conn.execute(text(f"REVOKE {unauth_role} FROM postgres;"))
             conn.execute(text(f"DROP ROLE IF EXISTS {unauth_role};"))
             conn.commit()
 
+
+@pytest.fixture(scope="module")
+def pg_recovery_env():
+    """
+    Isolated PostgreSQL schema mirroring Migration 005 recovery procedures,
+    evidence_recoveries append-only table, and hardened guard_audit_log_entry.
+    """
+    if engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL integration tests require a PostgreSQL database connection.")
+
+    suffix = uuid.uuid4().hex[:8]
+    schema = f"test_rec_{suffix}"
+    app_role = f"test_rec_app_{suffix}"
+
+    with engine.connect() as conn:
+        can_create = conn.execute(
+            text("SELECT rolsuper OR rolcreaterole FROM pg_roles WHERE rolname = current_user;")
+        ).scalar()
+        if not can_create:
+            pytest.skip("PostgreSQL integration tests require CREATEROLE privilege.")
+
+        conn.execute(text(f"CREATE ROLE {app_role} WITH NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;"))
+        conn.execute(text(f"GRANT {app_role} TO postgres;"))
+        conn.execute(text(f"CREATE SCHEMA {schema};"))
+        conn.commit()
+
+        conn.execute(text(f"""
+            CREATE TABLE {schema}.profiles (
+                id UUID PRIMARY KEY,
+                full_name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                is_active BOOLEAN NOT NULL DEFAULT TRUE
+            );
+            CREATE TABLE {schema}.cases (
+                id UUID PRIMARY KEY,
+                case_number TEXT NOT NULL,
+                title TEXT NOT NULL
+            );
+            CREATE TABLE {schema}.evidence (
+                id UUID PRIMARY KEY,
+                evidence_number TEXT NOT NULL,
+                case_id UUID REFERENCES {schema}.cases(id),
+                storage_path TEXT UNIQUE NOT NULL,
+                archive_storage_path TEXT UNIQUE NULL,
+                active_storage_path TEXT NULL,
+                sha256_hash TEXT NOT NULL,
+                current_custodian UUID REFERENCES {schema}.profiles(id)
+            );
+            CREATE TABLE {schema}.evidence_recoveries (
+                id UUID PRIMARY KEY,
+                evidence_id UUID REFERENCES {schema}.evidence(id),
+                recovery_method TEXT NOT NULL CHECK (recovery_method IN ('protected_backup', 'local_original')),
+                recovery_reason TEXT NOT NULL,
+                registered_sha256 TEXT NOT NULL,
+                recovered_sha256 TEXT NOT NULL,
+                previous_storage_path TEXT NOT NULL,
+                new_storage_path TEXT NOT NULL,
+                preserved_altered_path TEXT NULL,
+                altered_sha256 TEXT NULL,
+                previous_object_status TEXT NOT NULL CHECK (previous_object_status IN ('mismatched_preserved', 'missing', 'matched')),
+                recovered_by UUID REFERENCES {schema}.profiles(id),
+                recovered_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT clock_timestamp()
+            );
+            CREATE TABLE {schema}.audit_logs (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                actor_id UUID REFERENCES {schema}.profiles(id),
+                action TEXT NOT NULL,
+                entity_type TEXT NOT NULL,
+                entity_id UUID,
+                details JSONB DEFAULT '{{}}'::jsonb,
+                created_at TIMESTAMP WITHOUT TIME ZONE DEFAULT clock_timestamp()
+            );
+        """))
+        conn.commit()
+
+        conn.execute(text(f"""
+            CREATE OR REPLACE FUNCTION {schema}.guard_audit_log_entry()
+            RETURNS TRIGGER LANGUAGE plpgsql SET search_path = {schema}, public, pg_temp
+            AS $trig$
+            BEGIN
+                IF TG_OP IN ('UPDATE', 'DELETE') THEN
+                    RAISE EXCEPTION 'Audit logs are strictly append-only';
+                END IF;
+                IF TG_OP = 'INSERT' AND NEW.action IN ('CUSTODY_TRANSFER', 'EVIDENCE_RECOVERED', 'EVIDENCE_ARCHIVE_INITIALIZED') THEN
+                    IF CURRENT_USER = '{app_role}' THEN
+                        RAISE EXCEPTION 'Direct insertion of % audit events is prohibited', NEW.action;
+                    END IF;
+                END IF;
+                RETURN NEW;
+            END;
+            $trig$;
+            CREATE TRIGGER audit_log_guard BEFORE INSERT OR UPDATE OR DELETE ON {schema}.audit_logs
+            FOR EACH ROW EXECUTE FUNCTION {schema}.guard_audit_log_entry();
+
+            CREATE OR REPLACE FUNCTION {schema}.recover_evidence_object(
+                p_recovery_id UUID, p_evidence_id UUID, p_recovery_method TEXT, p_recovery_reason TEXT,
+                p_recovered_sha256 TEXT, p_previous_storage_path TEXT, p_new_storage_path TEXT,
+                p_preserved_altered_path TEXT, p_altered_sha256 TEXT, p_previous_object_status TEXT,
+                p_recovered_by UUID, p_new_archive_path TEXT DEFAULT NULL
+            ) RETURNS UUID LANGUAGE plpgsql SECURITY DEFINER SET search_path = {schema}, public, pg_temp
+            AS $proc$
+            DECLARE
+                v_actor_role TEXT; v_actor_active BOOLEAN;
+                v_reg_hash TEXT; v_active TEXT; v_orig TEXT; v_case_id UUID; v_curr TEXT;
+                v_rec_prefix TEXT; v_alt_prefix TEXT;
+            BEGIN
+                SELECT role, is_active INTO v_actor_role, v_actor_active FROM {schema}.profiles WHERE id = p_recovered_by;
+                IF NOT FOUND OR v_actor_active IS NOT TRUE OR v_actor_role <> 'administrator' THEN
+                    RAISE EXCEPTION 'Active administrator authorization required for recovery';
+                END IF;
+                SELECT sha256_hash, active_storage_path, storage_path, case_id
+                INTO v_reg_hash, v_active, v_orig, v_case_id
+                FROM {schema}.evidence WHERE id = p_evidence_id FOR UPDATE;
+                v_curr := COALESCE(v_active, v_orig);
+                IF p_previous_storage_path IS DISTINCT FROM v_curr THEN
+                    RAISE EXCEPTION 'Previous storage path mismatch';
+                END IF;
+                v_rec_prefix := 'cases/' || v_case_id::text || '/recovered/' || p_evidence_id::text || '_' || p_recovery_id::text || '_';
+                IF left(p_new_storage_path, length(v_rec_prefix)) <> v_rec_prefix THEN
+                    RAISE EXCEPTION 'Malformed recovered storage path';
+                END IF;
+                IF p_previous_object_status = 'mismatched_preserved' THEN
+                    v_alt_prefix := 'cases/' || v_case_id::text || '/altered/' || p_evidence_id::text || '_' || p_recovery_id::text || '_';
+                    IF p_preserved_altered_path IS NULL OR p_altered_sha256 IS NULL OR left(p_preserved_altered_path, length(v_alt_prefix)) <> v_alt_prefix THEN
+                        RAISE EXCEPTION 'Malformed or missing preserved altered-copy metadata';
+                    END IF;
+                ELSIF p_previous_object_status IN ('missing', 'matched') THEN
+                    IF p_preserved_altered_path IS NOT NULL OR p_altered_sha256 IS NOT NULL THEN
+                        RAISE EXCEPTION 'missing or matched status must not include preserved altered-copy metadata';
+                    END IF;
+                END IF;
+                IF lower(p_recovered_sha256) <> lower(v_reg_hash) THEN
+                    RAISE EXCEPTION 'Recovery candidate SHA-256 mismatch';
+                END IF;
+                INSERT INTO {schema}.evidence_recoveries (
+                    id, evidence_id, recovery_method, recovery_reason, registered_sha256, recovered_sha256,
+                    previous_storage_path, new_storage_path, preserved_altered_path, altered_sha256,
+                    previous_object_status, recovered_by
+                ) VALUES (
+                    p_recovery_id, p_evidence_id, p_recovery_method, p_recovery_reason, v_reg_hash, lower(p_recovered_sha256),
+                    p_previous_storage_path, p_new_storage_path, p_preserved_altered_path, p_altered_sha256,
+                    p_previous_object_status, p_recovered_by
+                );
+                UPDATE {schema}.evidence SET active_storage_path = p_new_storage_path WHERE id = p_evidence_id;
+                INSERT INTO {schema}.audit_logs (actor_id, action, entity_type, entity_id, details)
+                VALUES (p_recovered_by, 'EVIDENCE_RECOVERED', 'EVIDENCE', p_evidence_id, jsonb_build_object('recovery_id', p_recovery_id));
+                RETURN p_recovery_id;
+            END;
+            $proc$;
+        """))
+
+        conn.execute(text(f"""
+            GRANT USAGE ON SCHEMA {schema} TO {app_role};
+            GRANT SELECT ON {schema}.profiles, {schema}.cases, {schema}.evidence, {schema}.evidence_recoveries TO {app_role};
+            GRANT SELECT, INSERT ON {schema}.audit_logs TO {app_role};
+            GRANT EXECUTE ON FUNCTION {schema}.recover_evidence_object(UUID, UUID, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, UUID, TEXT) TO {app_role};
+        """))
+
+        admin_id = uuid.uuid4()
+        case_id = uuid.uuid4()
+        ev_id = uuid.uuid4()
+        orig_path = f"cases/{case_id}/{ev_id}_file.txt"
+        reg_hash = "a" * 64
+        conn.execute(text(f"INSERT INTO {schema}.profiles VALUES ('{admin_id}', 'Admin', 'administrator', true);"))
+        conn.execute(text(f"INSERT INTO {schema}.cases VALUES ('{case_id}', 'PG-REC-01', 'PG Recovery');"))
+        conn.execute(text(f"INSERT INTO {schema}.evidence (id, evidence_number, case_id, storage_path, sha256_hash, current_custodian) VALUES ('{ev_id}', 'EV-PG-1', '{case_id}', '{orig_path}', '{reg_hash}', '{admin_id}');"))
+        conn.commit()
+
+        yield {
+            "schema": schema,
+            "app_role": app_role,
+            "admin_id": admin_id,
+            "case_id": case_id,
+            "ev_id": ev_id,
+            "orig_path": orig_path,
+            "reg_hash": reg_hash,
+        }
+
+        conn.execute(text("RESET ROLE;"))
+
+        conn.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE;"))
+        conn.execute(text(f"REVOKE {app_role} FROM postgres;"))
+        conn.execute(text(f"DROP ROLE IF EXISTS {app_role};"))
+        conn.commit()
+
+
+def test_pg_recovery_hardening_and_audit_guard(pg_recovery_env):
+    s = pg_recovery_env["schema"]
+    app_role = pg_recovery_env["app_role"]
+    admin_id = pg_recovery_env["admin_id"]
+    case_id = pg_recovery_env["case_id"]
+    ev_id = pg_recovery_env["ev_id"]
+    orig_path = pg_recovery_env["orig_path"]
+    reg_hash = pg_recovery_env["reg_hash"]
+
+    with engine.connect() as conn:
+        conn.execute(text(f"SET ROLE {app_role};"))
+
+        # 1. Direct forged EVIDENCE_RECOVERED audit insert blocked
+        with pytest.raises(DBAPIError) as exc1:
+            with conn.begin_nested():
+                conn.execute(text(f"INSERT INTO {s}.audit_logs (actor_id, action, entity_type, entity_id) VALUES ('{admin_id}', 'EVIDENCE_RECOVERED', 'EVIDENCE', '{ev_id}');"))
+        assert "prohibited" in str(exc1.value).lower()
+
+        # 2. Previous storage path mismatch rejected
+        rec_id = uuid.uuid4()
+        with pytest.raises(DBAPIError) as exc2:
+            with conn.begin_nested():
+                conn.execute(text(f"SELECT {s}.recover_evidence_object('{rec_id}', '{ev_id}', 'protected_backup', 'Reason', '{reg_hash}', 'cases/wrong/path.txt', 'cases/{case_id}/recovered/{ev_id}_{rec_id}_file.txt', NULL, NULL, 'missing', '{admin_id}', NULL);"))
+        assert "Previous storage path mismatch" in str(exc2.value)
+
+        # 3. Malformed recovered path rejected
+        with pytest.raises(DBAPIError) as exc3:
+            with conn.begin_nested():
+                conn.execute(text(f"SELECT {s}.recover_evidence_object('{rec_id}', '{ev_id}', 'protected_backup', 'Reason', '{reg_hash}', '{orig_path}', 'cases/other/bad.txt', NULL, NULL, 'missing', '{admin_id}', NULL);"))
+        assert "Malformed recovered storage path" in str(exc3.value)
+
+        # 4. Inconsistent preserved-copy metadata rejected
+        with pytest.raises(DBAPIError) as exc4:
+            with conn.begin_nested():
+                conn.execute(text(f"SELECT {s}.recover_evidence_object('{rec_id}', '{ev_id}', 'protected_backup', 'Reason', '{reg_hash}', '{orig_path}', 'cases/{case_id}/recovered/{ev_id}_{rec_id}_file.txt', NULL, NULL, 'mismatched_preserved', '{admin_id}', NULL);"))
+        assert "preserved altered-copy metadata" in str(exc4.value)
+
+        # 5. Legitimate recovery succeeds and writes audit + recovery history
+        new_path = f"cases/{case_id}/recovered/{ev_id}_{rec_id}_file.txt"
+        alt_path = f"cases/{case_id}/altered/{ev_id}_{rec_id}_file.txt"
+        conn.execute(text(f"SELECT {s}.recover_evidence_object('{rec_id}', '{ev_id}', 'protected_backup', 'Valid recovery', '{reg_hash}', '{orig_path}', '{new_path}', '{alt_path}', '{'b'*64}', 'mismatched_preserved', '{admin_id}', NULL);"))
+        ev_row = conn.execute(text(f"SELECT storage_path, active_storage_path, sha256_hash FROM {s}.evidence WHERE id = '{ev_id}';")).mappings().one()
+        assert ev_row["storage_path"] == orig_path
+        assert ev_row["active_storage_path"] == new_path
+        assert ev_row["sha256_hash"] == reg_hash
+
+        conn.execute(text("RESET ROLE;"))
+
+
+
+
+@pytest.fixture(scope="module")
+def pg_custody_007_env():
+    """
+    Isolated PostgreSQL schema mirroring Migration 007 initial custody recording,
+    guard_custody_transfer_mutation, and INITIAL_CUSTODY_RECORDED audit protection.
+    """
+    if engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL integration tests require a PostgreSQL database connection.")
+
+    suffix = uuid.uuid4().hex[:8]
+    schema = f"test_cust007_{suffix}"
+    app_role = f"test_cust007_app_{suffix}"
+
+    with engine.connect() as conn:
+        can_create = conn.execute(
+            text("SELECT rolsuper OR rolcreaterole FROM pg_roles WHERE rolname = current_user;")
+        ).scalar()
+        if not can_create:
+            pytest.skip("PostgreSQL integration tests require CREATEROLE privilege.")
+
+        conn.execute(text(f"CREATE ROLE {app_role} WITH NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;"))
+        conn.execute(text(f"GRANT {app_role} TO postgres;"))
+        conn.execute(text(f"CREATE SCHEMA {schema};"))
+        conn.commit()
+
+        conn.execute(text(f"""
+            CREATE TABLE {schema}.profiles (
+                id UUID PRIMARY KEY, full_name TEXT NOT NULL, role TEXT NOT NULL, is_active BOOLEAN NOT NULL DEFAULT TRUE
+            );
+            CREATE TABLE {schema}.cases (
+                id UUID PRIMARY KEY, case_number TEXT NOT NULL, title TEXT NOT NULL
+            );
+            CREATE TABLE {schema}.case_assignments (
+                case_id UUID REFERENCES {schema}.cases(id),
+                investigator_id UUID REFERENCES {schema}.profiles(id),
+                PRIMARY KEY (case_id, investigator_id)
+            );
+            CREATE TABLE {schema}.evidence (
+                id UUID PRIMARY KEY, evidence_number TEXT NOT NULL,
+                case_id UUID REFERENCES {schema}.cases(id),
+                collected_by UUID REFERENCES {schema}.profiles(id),
+                registered_by UUID REFERENCES {schema}.profiles(id),
+                current_custodian UUID REFERENCES {schema}.profiles(id),
+                collected_at TIMESTAMP WITHOUT TIME ZONE NOT NULL
+            );
+            CREATE TABLE {schema}.custody_transfers (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                evidence_id UUID REFERENCES {schema}.evidence(id),
+                event_type TEXT NOT NULL DEFAULT 'TRANSFER' CHECK (event_type IN ('INITIAL_CUSTODY', 'TRANSFER')),
+                from_custodian UUID REFERENCES {schema}.profiles(id) NULL,
+                to_custodian UUID REFERENCES {schema}.profiles(id) NOT NULL,
+                transfer_reason TEXT NOT NULL,
+                transferred_by UUID REFERENCES {schema}.profiles(id) NOT NULL,
+                transferred_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT clock_timestamp(),
+                CHECK ((event_type = 'INITIAL_CUSTODY' AND from_custodian IS NULL) OR (event_type = 'TRANSFER' AND from_custodian IS NOT NULL AND from_custodian <> to_custodian))
+            );
+            CREATE UNIQUE INDEX idx_one_initial ON {schema}.custody_transfers (evidence_id) WHERE event_type = 'INITIAL_CUSTODY';
+            CREATE TABLE {schema}.audit_logs (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                actor_id UUID REFERENCES {schema}.profiles(id),
+                action TEXT NOT NULL, entity_type TEXT NOT NULL, entity_id UUID,
+                details JSONB DEFAULT '{{}}'::jsonb,
+                created_at TIMESTAMP WITHOUT TIME ZONE DEFAULT clock_timestamp()
+            );
+        """))
+        conn.commit()
+
+        conn.execute(text(f"""
+            CREATE OR REPLACE FUNCTION {schema}.guard_custody_transfer_mutation()
+            RETURNS TRIGGER LANGUAGE plpgsql SET search_path = {schema}, public, pg_temp AS $t$
+            BEGIN
+                IF TG_OP IN ('UPDATE', 'DELETE') THEN
+                    RAISE EXCEPTION 'Custody transfer records are strictly append-only';
+                END IF;
+                IF TG_OP = 'INSERT' AND CURRENT_USER = '{app_role}' THEN
+                    RAISE EXCEPTION 'Direct insertion into custody_transfers is prohibited';
+                END IF;
+                RETURN NEW;
+            END;
+            $t$;
+            CREATE TRIGGER custody_transfer_guard BEFORE INSERT OR UPDATE OR DELETE ON {schema}.custody_transfers
+            FOR EACH ROW EXECUTE FUNCTION {schema}.guard_custody_transfer_mutation();
+
+            CREATE OR REPLACE FUNCTION {schema}.guard_audit_log_entry()
+            RETURNS TRIGGER LANGUAGE plpgsql SET search_path = {schema}, public, pg_temp AS $a$
+            BEGIN
+                IF TG_OP = 'INSERT' AND NEW.action IN ('CUSTODY_TRANSFER', 'INITIAL_CUSTODY_RECORDED') AND CURRENT_USER = '{app_role}' THEN
+                    RAISE EXCEPTION 'Direct insertion of % audit events is prohibited', NEW.action;
+                END IF;
+                RETURN NEW;
+            END;
+            $a$;
+            CREATE TRIGGER audit_log_guard BEFORE INSERT OR UPDATE OR DELETE ON {schema}.audit_logs
+            FOR EACH ROW EXECUTE FUNCTION {schema}.guard_audit_log_entry();
+
+            CREATE OR REPLACE FUNCTION {schema}.record_initial_custody_on_insert()
+            RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = {schema}, public, pg_temp AS $p$
+            DECLARE
+                v_cid UUID; v_reg_role TEXT; v_reg_active BOOLEAN;
+                v_coll_role TEXT; v_coll_active BOOLEAN;
+            BEGIN
+                SELECT role, is_active INTO v_reg_role, v_reg_active FROM {schema}.profiles WHERE id = NEW.registered_by;
+                IF NOT FOUND OR v_reg_active IS NOT TRUE OR v_reg_role NOT IN ('administrator', 'investigator') THEN
+                    RAISE EXCEPTION 'Registering actor profile not found, inactive, or invalid role';
+                END IF;
+                IF v_reg_role = 'investigator' AND NOT EXISTS (
+                    SELECT 1 FROM {schema}.case_assignments WHERE case_id = NEW.case_id AND investigator_id = NEW.registered_by
+                ) THEN
+                    RAISE EXCEPTION 'Registering investigator is not assigned to this investigation case';
+                END IF;
+                IF NEW.current_custodian IS DISTINCT FROM NEW.collected_by THEN
+                    RAISE EXCEPTION 'Initial custody state mismatch';
+                END IF;
+                SELECT role, is_active INTO v_coll_role, v_coll_active FROM {schema}.profiles WHERE id = NEW.collected_by;
+                IF NOT FOUND OR v_coll_active IS NOT TRUE THEN
+                    RAISE EXCEPTION 'Collector profile not found or inactive';
+                END IF;
+                IF v_coll_role = 'investigator' AND NOT EXISTS (
+                    SELECT 1 FROM {schema}.case_assignments WHERE case_id = NEW.case_id AND investigator_id = NEW.collected_by
+                ) THEN
+                    RAISE EXCEPTION 'Collector investigator is not assigned to this investigation case';
+                ELSIF v_coll_role NOT IN ('administrator', 'investigator') THEN
+                    RAISE EXCEPTION 'Collector must have role administrator or investigator';
+                END IF;
+                INSERT INTO {schema}.custody_transfers (evidence_id, event_type, from_custodian, to_custodian, transfer_reason, transferred_by)
+                VALUES (NEW.id, 'INITIAL_CUSTODY', NULL, NEW.collected_by, 'Initial evidence collection and registration', NEW.registered_by)
+                RETURNING id INTO v_cid;
+                INSERT INTO {schema}.audit_logs (actor_id, action, entity_type, entity_id, details)
+                VALUES (NEW.registered_by, 'INITIAL_CUSTODY_RECORDED', 'EVIDENCE', NEW.id, jsonb_build_object('custody_record_id', v_cid));
+                RETURN NEW;
+            END;
+            $p$;
+        """))
+
+        conn.execute(text(f"""
+            GRANT USAGE ON SCHEMA {schema} TO {app_role};
+            GRANT SELECT ON {schema}.profiles, {schema}.cases, {schema}.case_assignments, {schema}.custody_transfers TO {app_role};
+            GRANT SELECT, INSERT ON {schema}.evidence, {schema}.audit_logs TO {app_role};
+            GRANT EXECUTE ON FUNCTION {schema}.record_initial_custody_on_insert() TO {app_role};
+        """))
+
+        admin_id, inv_ok_id, inv_bad_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+        case_id, legacy_ev_id = uuid.uuid4(), uuid.uuid4()
+        conn.execute(text(f"INSERT INTO {schema}.profiles VALUES ('{admin_id}', 'Admin', 'administrator', true), ('{inv_ok_id}', 'Inv1', 'investigator', true), ('{inv_bad_id}', 'Inv2', 'investigator', true);"))
+        conn.execute(text(f"INSERT INTO {schema}.cases VALUES ('{case_id}', 'PG-007', 'PG Custody');"))
+        conn.execute(text(f"INSERT INTO {schema}.case_assignments VALUES ('{case_id}', '{inv_ok_id}');"))
+        conn.execute(text(f"INSERT INTO {schema}.evidence VALUES ('{legacy_ev_id}', 'EV-PG-LEG', '{case_id}', '{admin_id}', '{admin_id}', '{admin_id}', clock_timestamp());"))
+        conn.execute(text(f"""
+            CREATE TRIGGER evidence_initial_custody_trigger
+            AFTER INSERT ON {schema}.evidence
+            FOR EACH ROW EXECUTE FUNCTION {schema}.record_initial_custody_on_insert();
+        """))
+        conn.commit()
+
+        yield {
+            "schema": schema, "app_role": app_role, "admin_id": admin_id,
+            "inv_ok_id": inv_ok_id, "inv_bad_id": inv_bad_id,
+            "case_id": case_id, "legacy_ev_id": legacy_ev_id,
+        }
+
+        conn.execute(text("RESET ROLE;"))
+        conn.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE;"))
+        conn.execute(text(f"REVOKE {app_role} FROM postgres;"))
+        conn.execute(text(f"DROP ROLE IF EXISTS {app_role};"))
+        conn.commit()
+
+
+def test_pg_initial_custody_and_append_only_custody_guard(pg_custody_007_env):
+    s = pg_custody_007_env["schema"]
+    app_role = pg_custody_007_env["app_role"]
+    admin_id = pg_custody_007_env["admin_id"]
+    inv_ok_id = pg_custody_007_env["inv_ok_id"]
+    inv_bad_id = pg_custody_007_env["inv_bad_id"]
+    case_id = pg_custody_007_env["case_id"]
+    legacy_ev_id = pg_custody_007_env["legacy_ev_id"]
+
+    with engine.connect() as conn:
+        conn.execute(text(f"SET ROLE {app_role};"))
+
+        # 1. Direct INSERT into custody_transfers blocked
+        with pytest.raises(DBAPIError):
+            with conn.begin_nested():
+                conn.execute(text(f"INSERT INTO {s}.custody_transfers (evidence_id, event_type, to_custodian, transfer_reason, transferred_by) VALUES ('{legacy_ev_id}', 'INITIAL_CUSTODY', '{admin_id}', 'Forge', '{admin_id}');"))
+
+        # 2. Direct INITIAL_CUSTODY_RECORDED audit insert blocked
+        with pytest.raises(DBAPIError):
+            with conn.begin_nested():
+                conn.execute(text(f"INSERT INTO {s}.audit_logs (actor_id, action, entity_type, entity_id) VALUES ('{admin_id}', 'INITIAL_CUSTODY_RECORDED', 'EVIDENCE', '{legacy_ev_id}');"))
+
+        # 3. Legacy evidence has no INITIAL_CUSTODY and updating it does NOT trigger INITIAL_CUSTODY
+        conn.execute(text("RESET ROLE;"))
+        conn.execute(text(f"UPDATE {s}.evidence SET current_custodian = '{inv_ok_id}' WHERE id = '{legacy_ev_id}';"))
+        assert conn.execute(text(f"SELECT count(*) FROM {s}.custody_transfers WHERE evidence_id = '{legacy_ev_id}';")).scalar() == 0
+
+        conn.execute(text(f"SET ROLE {app_role};"))
+        # 4. Unassigned registering investigator is rejected and rolls back evidence INSERT
+        bad_ev_id = uuid.uuid4()
+        with pytest.raises(DBAPIError):
+            with conn.begin_nested():
+                conn.execute(text(f"INSERT INTO {s}.evidence VALUES ('{bad_ev_id}', 'EV-PG-BAD', '{case_id}', '{inv_ok_id}', '{inv_bad_id}', '{inv_ok_id}', clock_timestamp());"))
+        assert conn.execute(text(f"SELECT count(*) FROM {s}.evidence WHERE id = '{bad_ev_id}';")).scalar() == 0
+
+        # 5. Unassigned collector is rejected and rolls back evidence INSERT
+        bad_coll_ev_id = uuid.uuid4()
+        with pytest.raises(DBAPIError):
+            with conn.begin_nested():
+                conn.execute(text(f"INSERT INTO {s}.evidence VALUES ('{bad_coll_ev_id}', 'EV-PG-BCOLL', '{case_id}', '{inv_bad_id}', '{admin_id}', '{inv_bad_id}', clock_timestamp());"))
+        assert conn.execute(text(f"SELECT count(*) FROM {s}.evidence WHERE id = '{bad_coll_ev_id}';")).scalar() == 0
+
+        # 6. Assigned registering investigator + valid collector automatically creates INITIAL_CUSTODY + audit log
+        new_ev_id = uuid.uuid4()
+        conn.execute(text(f"INSERT INTO {s}.evidence VALUES ('{new_ev_id}', 'EV-PG-NEW', '{case_id}', '{inv_ok_id}', '{inv_ok_id}', '{inv_ok_id}', clock_timestamp());"))
+        cid = conn.execute(text(f"SELECT id FROM {s}.custody_transfers WHERE evidence_id = '{new_ev_id}' AND event_type = 'INITIAL_CUSTODY';")).scalar()
+        assert cid is not None
+        audit_cnt = conn.execute(text(f"SELECT count(*) FROM {s}.audit_logs WHERE entity_id = '{new_ev_id}' AND action = 'INITIAL_CUSTODY_RECORDED';")).scalar()
+        assert audit_cnt == 1
+
+        # 7. UPDATE and DELETE on custody_transfers blocked even as postgres
+        conn.execute(text("RESET ROLE;"))
+        with pytest.raises(DBAPIError):
+            with conn.begin_nested():
+                conn.execute(text(f"UPDATE {s}.custody_transfers SET transfer_reason = 'Tamper' WHERE id = '{cid}';"))
+        with pytest.raises(DBAPIError):
+            with conn.begin_nested():
+                conn.execute(text(f"DELETE FROM {s}.custody_transfers WHERE id = '{cid}';"))
+
+
+@pytest.fixture(scope="module")
+def pg_audit_008_env():
+    """
+    Isolated PostgreSQL schema mirroring Migration 008 SHA-256 audit hash chaining,
+    canonical_jsonb, server-enforced timestamps, and append-only guard.
+    """
+    if engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL integration tests require a PostgreSQL database connection.")
+
+    suffix = uuid.uuid4().hex[:8]
+    schema = f"test_aud008_{suffix}"
+    app_role = f"test_aud008_app_{suffix}"
+
+    with engine.connect() as conn:
+        can_create = conn.execute(
+            text("SELECT rolsuper OR rolcreaterole FROM pg_roles WHERE rolname = current_user;")
+        ).scalar()
+        if not can_create:
+            pytest.skip("PostgreSQL integration tests require CREATEROLE privilege.")
+
+        conn.execute(text("CREATE EXTENSION IF NOT EXISTS pgcrypto;"))
+        conn.execute(text(f"CREATE ROLE {app_role} WITH NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;"))
+        conn.execute(text(f"GRANT {app_role} TO postgres;"))
+        conn.execute(text(f"CREATE SCHEMA {schema};"))
+        conn.execute(text(f"""
+            CREATE TABLE {schema}.audit_logs (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                actor_id UUID NULL,
+                action TEXT NOT NULL,
+                entity_type TEXT NOT NULL,
+                entity_id UUID NULL,
+                details JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+                created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT (clock_timestamp() AT TIME ZONE 'UTC'),
+                sequence_number BIGINT NULL,
+                prev_hash TEXT NULL,
+                entry_hash TEXT NULL,
+                CONSTRAINT audit_logs_hash_chain_consistency_check CHECK (
+                    (sequence_number IS NULL AND prev_hash IS NULL AND entry_hash IS NULL)
+                    OR (sequence_number >= 1 AND prev_hash ~ '^[0-9a-f]{{64}}$' AND entry_hash ~ '^[0-9a-f]{{64}}$')
+                )
+            );
+            CREATE UNIQUE INDEX idx_seq ON {schema}.audit_logs (sequence_number) WHERE sequence_number IS NOT NULL;
+        """))
+        # Insert 1 legacy row BEFORE attaching trigger
+        legacy_id = uuid.uuid4()
+        conn.execute(text(f"INSERT INTO {schema}.audit_logs (id, action, entity_type) VALUES ('{legacy_id}', 'LEGACY_PRE_008', 'SYSTEM');"))
+
+        conn.execute(text(f"""
+            CREATE OR REPLACE FUNCTION {schema}.canonical_jsonb(val JSONB) RETURNS TEXT LANGUAGE plpgsql IMMUTABLE AS $c$
+            DECLARE v_type TEXT; v_res TEXT;
+            BEGIN
+                IF val IS NULL THEN RETURN 'null'; END IF;
+                v_type := jsonb_typeof(val);
+                IF v_type = 'object' THEN
+                    SELECT '{{' || COALESCE(string_agg(to_json(k)::text || ':' || {schema}.canonical_jsonb(v), ',' ORDER BY k COLLATE "C"), '') || '}}' INTO v_res FROM jsonb_each(val) AS t(k, v);
+                    RETURN v_res;
+                ELSIF v_type = 'array' THEN
+                    SELECT '[' || COALESCE(string_agg({schema}.canonical_jsonb(elem), ',' ORDER BY ord), '') || ']' INTO v_res FROM jsonb_array_elements(val) WITH ORDINALITY AS t(elem, ord);
+                    RETURN v_res;
+                ELSE
+                    RETURN val::text;
+                END IF;
+            END;
+            $c$;
+
+            CREATE OR REPLACE FUNCTION {schema}.guard_audit_log_entry() RETURNS TRIGGER LANGUAGE plpgsql SET search_path = {schema}, public, extensions, pg_temp AS $g$
+            DECLARE v_last_seq BIGINT; v_last_hash TEXT; v_next_seq BIGINT; v_prev_hash TEXT; v_payload TEXT;
+            BEGIN
+                IF TG_OP IN ('UPDATE', 'DELETE') THEN
+                    RAISE EXCEPTION 'Audit logs are strictly append-only';
+                END IF;
+                IF CURRENT_USER = '{app_role}' AND (NEW.sequence_number IS NOT NULL OR NEW.prev_hash IS NOT NULL OR NEW.entry_hash IS NOT NULL) THEN
+                    RAISE EXCEPTION 'Direct specification of audit hash-chain fields is prohibited';
+                END IF;
+                PERFORM pg_advisory_xact_lock(hashtext('{schema}.audit_logs.hash_chain'));
+                NEW.id := COALESCE(NEW.id, gen_random_uuid());
+                NEW.details := COALESCE(NEW.details, '{{}}'::jsonb);
+                NEW.created_at := (clock_timestamp() AT TIME ZONE 'UTC');
+                SELECT sequence_number, entry_hash INTO v_last_seq, v_last_hash FROM {schema}.audit_logs WHERE sequence_number IS NOT NULL ORDER BY sequence_number DESC LIMIT 1;
+                IF NOT FOUND THEN v_next_seq := 1; v_prev_hash := repeat('0', 64);
+                ELSE v_next_seq := v_last_seq + 1; v_prev_hash := v_last_hash; END IF;
+                v_payload := 'v1|' || v_next_seq::text || '|' || v_prev_hash || '|' || lower(NEW.id::text) || '|' || COALESCE(lower(NEW.actor_id::text), '') || '|' || NEW.action || '|' || NEW.entity_type || '|' || COALESCE(lower(NEW.entity_id::text), '') || '|' || to_char(NEW.created_at, 'YYYY-MM-DD"T"HH24:MI:SS.US') || '|' || {schema}.canonical_jsonb(NEW.details);
+                NEW.sequence_number := v_next_seq;
+                NEW.prev_hash := v_prev_hash;
+                NEW.entry_hash := encode(digest(convert_to(v_payload, 'UTF8'), 'sha256'), 'hex');
+                RETURN NEW;
+            END;
+            $g$;
+
+            CREATE TRIGGER audit_log_guard BEFORE INSERT OR UPDATE OR DELETE ON {schema}.audit_logs
+            FOR EACH ROW EXECUTE FUNCTION {schema}.guard_audit_log_entry();
+
+            GRANT USAGE ON SCHEMA {schema} TO {app_role};
+            GRANT SELECT, INSERT ON {schema}.audit_logs TO {app_role};
+            GRANT EXECUTE ON FUNCTION {schema}.canonical_jsonb(JSONB) TO {app_role};
+            GRANT EXECUTE ON FUNCTION {schema}.guard_audit_log_entry() TO {app_role};
+        """))
+        conn.commit()
+
+        yield {"schema": schema, "app_role": app_role, "legacy_id": legacy_id}
+
+        conn.execute(text("RESET ROLE;"))
+        conn.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE;"))
+        conn.execute(text(f"REVOKE {app_role} FROM postgres;"))
+        conn.execute(text(f"DROP ROLE IF EXISTS {app_role};"))
+        conn.commit()
+
+
+def test_pg_audit_hash_chain_and_concurrency_guard(pg_audit_008_env):
+    from concurrent.futures import ThreadPoolExecutor
+    from src.audit.service import compute_audit_entry_hash
+
+    s = pg_audit_008_env["schema"]
+    app_role = pg_audit_008_env["app_role"]
+
+    with engine.connect() as conn:
+        conn.execute(text(f"SET ROLE {app_role};"))
+
+        # 1. Restricted role cannot inject sequence_number or entry_hash
+        with pytest.raises(DBAPIError):
+            with conn.begin_nested():
+                conn.execute(text(f"INSERT INTO {s}.audit_logs (action, entity_type, sequence_number, prev_hash, entry_hash) VALUES ('FORGE', 'SYSTEM', 99, '{'0'*64}', '{'a'*64}');"))
+
+        # 2. Normal insert computes hash matching Python compute_audit_entry_hash byte-for-byte
+        conn.execute(text(f"""
+            INSERT INTO {s}.audit_logs (action, entity_type, details)
+            VALUES ('CASE_CREATED', 'CASE', '{{"z": 1, "a": {{"nested": [true, "ok"]}}}}'::jsonb);
+        """))
+        conn.commit()
+
+        # 2b. Restricted role UPDATE and DELETE on audit_logs are rejected by PostgreSQL
+        with pytest.raises(DBAPIError):
+            with conn.begin_nested():
+                conn.execute(text(f"UPDATE {s}.audit_logs SET action = 'TAMPERED' WHERE sequence_number = 1;"))
+        with pytest.raises(DBAPIError):
+            with conn.begin_nested():
+                conn.execute(text(f"DELETE FROM {s}.audit_logs WHERE sequence_number = 1;"))
+
+    # 3. Concurrent inserts serialize via advisory lock and form contiguous chain
+    def _insert_worker(idx: int):
+        with engine.connect() as c:
+            c.execute(text(f"SET ROLE {app_role};"))
+            c.execute(text(f"INSERT INTO {s}.audit_logs (action, entity_type, details) VALUES ('CONCURRENT_{idx}', 'SYSTEM', '{{\"idx\": {idx}}}'::jsonb);"))
+            c.commit()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(_insert_worker, range(4)))
+
+    with engine.connect() as conn:
+        rows = conn.execute(text(f"SELECT * FROM {s}.audit_logs WHERE sequence_number IS NOT NULL ORDER BY sequence_number ASC;")).mappings().all()
+        assert [r["sequence_number"] for r in rows] == [1, 2, 3, 4, 5]
+        prev = "0" * 64
+        for r in rows:
+            assert r["prev_hash"] == prev
+            expected = compute_audit_entry_hash(
+                sequence_number=r["sequence_number"],
+                prev_hash=r["prev_hash"],
+                log_id=r["id"],
+                actor_id=r["actor_id"],
+                action=r["action"],
+                entity_type=r["entity_type"],
+                entity_id=r["entity_id"],
+                created_at=r["created_at"],
+                details=r["details"],
+            )
+            assert r["entry_hash"] == expected
+            prev = r["entry_hash"]

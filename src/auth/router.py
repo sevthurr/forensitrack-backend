@@ -1,7 +1,7 @@
 import re
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -13,6 +13,7 @@ from src.auth.dependencies import (
 from src.audit.service import record_audit
 from src.database.core import get_db
 from src.entities.models import AuditLog, Profile, utc_now
+from src.rate_limiting import limiter
 from src.users.service import get_admin_supabase_client
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
@@ -356,7 +357,9 @@ def investigator_check(
 
 
 @router.post("/audit-event", status_code=status.HTTP_204_NO_CONTENT)
+@limiter.limit("10/minute")
 def log_auth_event(
+    request: Request,
     payload: AuthAuditEvent,
     current_user: Annotated[dict, Depends(get_authenticated_profile)],
     db: Session = Depends(get_db),
@@ -367,6 +370,9 @@ def log_auth_event(
         action=payload.event,
         entity_type="AUTH",
         entity_id=current_user["id"],
-        details={"role": current_user.get("role")},
+        details={
+            "role": current_user.get("role"),
+            "source": "client_reported",
+        },
     )
     db.commit()

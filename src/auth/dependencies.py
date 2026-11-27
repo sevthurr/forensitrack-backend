@@ -31,7 +31,7 @@ def get_authenticated_profile(
         payload = jwt.decode(
             token,
             signing_key.key,
-            algorithms=["RS256", "ES256", "HS256"],
+            algorithms=["ES256", "RS256"],
             audience="authenticated",
             issuer=f"{settings.supabase_url.rstrip('/')}/auth/v1",
             leeway=60,

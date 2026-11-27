@@ -13,7 +13,8 @@ class CustodyTransferResponse(BaseModel):
     id: UUID
     evidence_id: UUID
     evidence_number: str | None = None
-    from_custodian: UUID
+    event_type: str = "TRANSFER"
+    from_custodian: UUID | None = None
     from_custodian_name: str | None = None
     to_custodian: UUID
     to_custodian_name: str | None = None
@@ -21,5 +22,16 @@ class CustodyTransferResponse(BaseModel):
     transferred_by: UUID
     transferred_by_name: str | None = None
     transferred_at: datetime
+    collected_at: datetime | None = None
+    collected_by: UUID | None = None
+    collected_by_name: str | None = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class CustodyRecipientResponse(BaseModel):
+    id: UUID
+    full_name: str
+    role: str
 
     model_config = ConfigDict(from_attributes=True)

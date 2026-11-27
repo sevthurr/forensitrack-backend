@@ -21,20 +21,26 @@ tags_metadata = [
     {"name": "Dashboard", "description": "Real-time metrics, case status counts, and activity timelines."},
 ]
 
+settings.validate_production_settings()
+is_production = settings.app_env.strip().lower() == "production"
+
 app = FastAPI(
     title="ForensiTrack API",
     description="Web-based digital evidence management system backend with SHA-256 integrity verification, chain-of-custody tracking, and centralized audit logging.",
     version="1.0.0",
     openapi_tags=tags_metadata,
+    docs_url=None if is_production else "/docs",
+    redoc_url=None if is_production else "/redoc",
+    openapi_url=None if is_production else "/openapi.json",
 )
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
-# CORS Configuration
+# CORS Configuration (no wildcard fallback when allow_credentials=True)
 origins = settings.get_cors_origins_list()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=origins if origins else ["*"],
+    allow_origins=origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -49,7 +55,7 @@ def home():
         "system": settings.app_name,
         "environment": settings.app_env,
         "status": "online",
-        "docs_url": "/docs",
+        "docs_url": None if is_production else "/docs",
     }
 
 

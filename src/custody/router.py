@@ -4,11 +4,12 @@ from sqlalchemy.orm import Session
 
 from src.auth.dependencies import get_current_user
 from src.database.core import get_db
-from src.custody.schemas import CustodyTransferCreate, CustodyTransferResponse
+from src.custody.schemas import CustodyRecipientResponse, CustodyTransferCreate, CustodyTransferResponse
 from src.custody.service import (
     transfer_custody,
     get_evidence_custody_history,
     get_case_custody_history,
+    get_eligible_custody_recipients,
 )
 
 router = APIRouter(prefix="/api/custody", tags=["Chain of Custody"])
@@ -39,6 +40,19 @@ def get_evidence_custody(
     Retrieve chronological chain-of-custody transfer history for a specific evidence item.
     """
     return get_evidence_custody_history(db=db, evidence_id=evidence_id, current_user=current_user)
+
+
+@router.get("/evidence/{evidence_id}/eligible-recipients", response_model=list[CustodyRecipientResponse])
+def list_eligible_recipients(
+    evidence_id: UUID,
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    List active Administrators and case-assigned Investigators eligible to receive custody,
+    excluding the current custodian.
+    """
+    return get_eligible_custody_recipients(db=db, evidence_id=evidence_id, current_user=current_user)
 
 
 @router.get("/cases/{case_id}", response_model=list[CustodyTransferResponse])
