@@ -473,3 +473,14 @@ def test_get_invite_redirect_url_production_fallback():
         cors_origins="https://forensitrack.onrender.com",
     )
     assert s_explicit.get_invite_redirect_url() == "https://app.forensitrack.com/#/accept-invite"
+
+    s_stale_env_invite = Settings(
+        _env_file=None,
+        database_url="sqlite:///./test.db",
+        supabase_url="https://example.supabase.co",
+        supabase_publishable_key="pk",
+        app_env="production",
+        frontend_url="https://forensitrack.vercel.app",
+        invite_redirect_url="http://localhost:5173/#/accept-invite",
+    )
+    assert s_stale_env_invite.get_invite_redirect_url() == "https://forensitrack.vercel.app/#/accept-invite"

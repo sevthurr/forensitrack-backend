@@ -37,11 +37,14 @@ class Settings(BaseSettings):
             )
 
     def get_invite_redirect_url(self) -> str:
+        is_prod = self.app_env.strip().lower() == "production"
         if self.invite_redirect_url and self.invite_redirect_url.strip():
-            return self.invite_redirect_url.strip()
+            explicit = self.invite_redirect_url.strip()
+            if not (is_prod and explicit.startswith(("http://localhost", "http://127.0.0.1"))):
+                return explicit
 
         base_url = self.frontend_url.strip().rstrip("/")
-        if self.app_env.strip().lower() == "production" and base_url in {
+        if is_prod and base_url in {
             "http://localhost:5173",
             "http://127.0.0.1:5173",
         }:
