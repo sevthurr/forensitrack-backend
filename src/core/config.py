@@ -39,7 +39,19 @@ class Settings(BaseSettings):
     def get_invite_redirect_url(self) -> str:
         if self.invite_redirect_url and self.invite_redirect_url.strip():
             return self.invite_redirect_url.strip()
-        return f"{self.frontend_url.rstrip('/')}/#/accept-invite"
+
+        base_url = self.frontend_url.strip().rstrip("/")
+        if self.app_env.strip().lower() == "production" and base_url in {
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+        }:
+            for origin in self.get_cors_origins_list():
+                normalized = origin.rstrip("/")
+                if not normalized.startswith(("http://localhost", "http://127.0.0.1")):
+                    base_url = normalized
+                    break
+
+        return f"{base_url}/#/accept-invite"
 
     model_config = SettingsConfigDict(
         env_file=ENV_FILE,
