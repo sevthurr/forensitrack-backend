@@ -426,3 +426,24 @@ def test_self_profile_get_and_patch(investigator_client, investigator_1):
     )
     assert patch_res.status_code == status.HTTP_200_OK
     assert patch_res.json()["full_name"] == "Detective Miller Senior"
+
+
+def test_admin_supabase_client_uses_extended_timeout():
+    from src.users.service import get_admin_supabase_client
+
+    with patch("src.users.service.settings") as mock_settings, patch(
+        "src.users.service.create_client"
+    ) as mock_create_client:
+        mock_settings.supabase_url = "https://example.supabase.co"
+        mock_settings.supabase_service_role_key = "test-service-role-key"
+
+        get_admin_supabase_client()
+
+        mock_create_client.assert_called_once()
+        options = mock_create_client.call_args.kwargs["options"]
+        assert options.httpx_client is not None
+        try:
+            assert options.httpx_client.timeout.read == 30.0
+            assert options.httpx_client.timeout.connect == 10.0
+        finally:
+            options.httpx_client.close()

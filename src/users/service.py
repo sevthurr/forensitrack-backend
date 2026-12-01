@@ -2,6 +2,7 @@ import logging
 import secrets
 from uuid import UUID
 from typing import Any
+import httpx
 from fastapi import HTTPException, status
 from sqlalchemy import select, func, or_, desc
 from sqlalchemy.orm import Session
@@ -13,6 +14,11 @@ from src.audit.service import record_audit
 from src.users.schemas import UserCreate, UserUpdate, UserProfileUpdate
 
 logger = logging.getLogger(__name__)
+
+
+# Supabase Auth's invite/reset calls synchronously wait for SMTP delivery, which
+# frequently exceeds httpx's 5s default read timeout in deployed environments.
+SUPABASE_ADMIN_HTTP_TIMEOUT = httpx.Timeout(30.0, connect=10.0)
 
 
 def get_admin_supabase_client():
@@ -28,6 +34,11 @@ def get_admin_supabase_client():
             flow_type="implicit",
             auto_refresh_token=False,
             persist_session=False,
+            httpx_client=httpx.Client(
+                timeout=SUPABASE_ADMIN_HTTP_TIMEOUT,
+                follow_redirects=True,
+                http2=True,
+            ),
         ),
     )
 
