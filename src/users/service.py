@@ -124,10 +124,12 @@ def create_user_account(
         except Exception as list_err:
             logger.debug(f"Pre-invite email check skipped: {list_err}")
 
+        redirect_to = settings.get_invite_redirect_url()
+        logger.info("Sending Supabase invite to %s with redirect_to=%s", normalized_email, redirect_to)
         auth_response = admin_client.auth.admin.invite_user_by_email(
             normalized_email,
             {
-                "redirect_to": settings.get_invite_redirect_url(),
+                "redirect_to": redirect_to,
                 "data": {
                     "full_name": user_data.full_name,
                     "role": user_data.role,
@@ -242,6 +244,7 @@ def resend_user_invitation(
             )
 
         redirect_to = settings.get_invite_redirect_url()
+        logger.info("Resending Supabase invite to %s with redirect_to=%s", email, redirect_to)
         try:
             admin_client.auth.admin.invite_user_by_email(
                 email,
@@ -262,6 +265,11 @@ def resend_user_invitation(
             ):
                 # User already clicked the initial invite link (confirming email in auth.users)
                 # but exited before completing password setup/activation; send a fresh single-use link.
+                logger.info(
+                    "User %s already confirmed in Supabase Auth; sending recovery link with redirect_to=%s",
+                    email,
+                    redirect_to,
+                )
                 admin_client.auth.reset_password_for_email(
                     email,
                     {"redirect_to": redirect_to},

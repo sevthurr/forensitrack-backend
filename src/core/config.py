@@ -54,7 +54,12 @@ class Settings(BaseSettings):
                     base_url = normalized
                     break
 
-        return f"{base_url}/#/accept-invite"
+        # Return the origin root without a '#' hash fragment. Supabase's email
+        # ConfirmationURL embeds redirect_to in the query string, where an
+        # unencoded '#' is stripped by browsers before reaching /auth/v1/verify.
+        # The frontend Layout intercepts #access_token= / #error= at root and
+        # renders AcceptInvite directly.
+        return f"{base_url}/"
 
     model_config = SettingsConfigDict(
         env_file=ENV_FILE,

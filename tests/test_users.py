@@ -461,7 +461,7 @@ def test_get_invite_redirect_url_production_fallback():
         frontend_url="http://localhost:5173",
         cors_origins="https://forensitrack.onrender.com",
     )
-    assert s.get_invite_redirect_url() == "https://forensitrack.onrender.com/#/accept-invite"
+    assert s.get_invite_redirect_url() == "https://forensitrack.onrender.com/"
 
     s_explicit = Settings(
         _env_file=None,
@@ -472,7 +472,7 @@ def test_get_invite_redirect_url_production_fallback():
         frontend_url="https://app.forensitrack.com",
         cors_origins="https://forensitrack.onrender.com",
     )
-    assert s_explicit.get_invite_redirect_url() == "https://app.forensitrack.com/#/accept-invite"
+    assert s_explicit.get_invite_redirect_url() == "https://app.forensitrack.com/"
 
     s_stale_env_invite = Settings(
         _env_file=None,
@@ -483,4 +483,4 @@ def test_get_invite_redirect_url_production_fallback():
         frontend_url="https://forensitrack.vercel.app",
         invite_redirect_url="http://localhost:5173/#/accept-invite",
     )
-    assert s_stale_env_invite.get_invite_redirect_url() == "https://forensitrack.vercel.app/#/accept-invite"
+    assert s_stale_env_invite.get_invite_redirect_url() == "https://forensitrack.vercel.app/"
