@@ -1,4 +1,5 @@
-from fastapi import FastAPI
+from datetime import datetime, timezone
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -44,7 +45,16 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Server-Time"],
 )
+
+
+@app.middleware("http")
+async def attach_server_time_header(request: Request, call_next):
+    request_start_utc = datetime.now(timezone.utc).isoformat()
+    response = await call_next(request)
+    response.headers["X-Server-Time"] = request_start_utc
+    return response
 
 register_routes(app=app)
 

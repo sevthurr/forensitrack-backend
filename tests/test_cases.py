@@ -570,3 +570,310 @@ def test_unassigned_collector_intake_and_case_based_access(
     pdf_res = client.get(f"/api/reports/cases/{case['id']}/pdf")
     assert pdf_res.status_code == status.HTTP_200_OK
     assert pdf_res.content.startswith(b"%PDF")
+
+
+def test_closed_case_archiving_lifecycle_rbac_and_audit(
+    client, as_user, admin_user, investigator_1, investigator_2, db_session, monkeypatch
+):
+    import hashlib
+    from src.entities.models import Evidence
+    from src.evidence import service as evidence_service
+    from src.audit.service import verify_audit_log_chain
+
+    sample_bytes = b"forensic-archive-verification-bytes"
+    sample_hash = hashlib.sha256(sample_bytes).hexdigest()
+    monkeypatch.setattr(evidence_service.storage_service, "download_file", lambda *a, **kw: sample_bytes)
+
+    # 1. Create Open and In Progress cases + assign investigator_1
+    as_user(admin_user)
+    open_case = client.post(
+        "/api/cases",
+        json={"case_number": "FT-2026-001", "title": "Open Case"},
+    ).json()
+    closed_case = client.post(
+        "/api/cases",
+        json={"case_number": "FT-2026-002", "title": "To Be Archived"},
+    ).json()
+    client.post(
+        f"/api/cases/{closed_case['id']}/assignments",
+        json={"investigator_id": str(investigator_1["id"])},
+    )
+
+    # Add note + evidence on closed_case before closing
+    as_user(investigator_1)
+    note_res = client.post(
+        f"/api/cases/{closed_case['id']}/notes",
+        json={"content": "Initial forensic findings"},
+    )
+    assert note_res.status_code == status.HTTP_201_CREATED
+
+    ev = Evidence(
+        evidence_number="EV-ARCH-001",
+        case_id=__import__("uuid").UUID(closed_case["id"]),
+        original_filename="disk.img",
+        file_type="application/octet-stream",
+        file_size=len(sample_bytes),
+        storage_path="cases/arch/ev1.img",
+        sha256_hash=sample_hash,
+        collected_by=investigator_1["id"],
+        collected_at=__import__("datetime").datetime(2026, 12, 1, 10, 0, 0),
+        registered_by=investigator_1["id"],
+        current_custodian=investigator_1["id"],
+    )
+    db_session.add(ev)
+    db_session.commit()
+
+    # Open and In Progress cases cannot be archived
+    as_user(admin_user)
+    assert (
+        client.post(
+            f"/api/cases/{open_case['id']}/archive",
+            json={"reason": "Investigation Completed"},
+        ).status_code
+        == status.HTTP_400_BAD_REQUEST
+    )
+    assert (
+        client.post(
+            f"/api/cases/{closed_case['id']}/archive",
+            json={"reason": "Investigation Completed"},
+        ).status_code
+        == status.HTTP_400_BAD_REQUEST
+    )
+
+    # Close the case
+    close_res = client.patch(f"/api/cases/{closed_case['id']}/status", json={"status": "closed"})
+    assert close_res.status_code == status.HTTP_200_OK
+
+    # Investigator cannot archive or unarchive
+    as_user(investigator_1)
+    assert (
+        client.post(
+            f"/api/cases/{closed_case['id']}/archive",
+            json={"reason": "Investigation Completed"},
+        ).status_code
+        == status.HTTP_403_FORBIDDEN
+    )
+    assert client.post(f"/api/cases/{closed_case['id']}/unarchive").status_code == status.HTTP_403_FORBIDDEN
+
+    # Admin must provide a valid reason (Other without custom_reason rejected)
+    as_user(admin_user)
+    assert (
+        client.post(
+            f"/api/cases/{closed_case['id']}/archive",
+            json={"reason": "Other", "custom_reason": "   "},
+        ).status_code
+        == status.HTTP_422_UNPROCESSABLE_ENTITY
+    )
+
+    # Admin archives the closed case with preset reason -> verifies stored SHA-256
+    arch_res = client.post(
+        f"/api/cases/{closed_case['id']}/archive",
+        json={"reason": "Investigation Completed"},
+    )
+    assert arch_res.status_code == status.HTTP_200_OK
+    arch_data = arch_res.json()
+    assert arch_data["status"] == "closed"
+    assert arch_data["archived_at"] is not None
+    assert arch_data["archived_by"] == str(admin_user["id"])
+    assert arch_data["archived_by_name"] == admin_user["full_name"]
+    assert arch_data["archive_reason"] == "Investigation Completed"
+    assert arch_data["archive_integrity_summary"]["verified_count"] == 1
+    assert arch_data["archive_integrity_summary"]["mismatched_count"] == 0
+    assert arch_data["archive_integrity_summary"]["unavailable_count"] == 0
+    assert "1 Verified" in arch_data["archive_integrity_summary"]["summary_text"]
+
+    # Duplicate archive rejected
+    assert (
+        client.post(
+            f"/api/cases/{closed_case['id']}/archive",
+            json={"reason": "Investigation Completed"},
+        ).status_code
+        == status.HTTP_400_BAD_REQUEST
+    )
+
+    # Disappears from Active Cases, appears in Archived Cases
+    active_ids = {c["id"] for c in client.get("/api/cases").json()["items"]}
+    archived_ids = {c["id"] for c in client.get("/api/cases?archive_filter=archived").json()["items"]}
+    assert closed_case["id"] not in active_ids
+    assert open_case["id"] in active_ids
+    assert closed_case["id"] in archived_ids
+
+    # Direct reopening of archived case is blocked
+    reopen_blocked = client.patch(f"/api/cases/{closed_case['id']}/status", json={"status": "in_progress"})
+    assert reopen_blocked.status_code == status.HTTP_400_BAD_REQUEST
+    assert "unarchive" in reopen_blocked.json()["detail"].lower()
+
+    # Closed-case restrictions still apply while archived
+    assert client.patch(f"/api/cases/{closed_case['id']}", json={"title": "Edited"}).status_code == status.HTTP_400_BAD_REQUEST
+    assert client.post(f"/api/cases/{closed_case['id']}/notes", json={"content": "Blocked"}).status_code == status.HTTP_400_BAD_REQUEST
+
+    # Assigned investigator can view archived case, notes, evidence, and generate PDF report
+    as_user(investigator_1)
+    inv_active = {c["id"] for c in client.get("/api/cases?archive_filter=active").json()["items"]}
+    inv_archived = {c["id"] for c in client.get("/api/cases?archive_filter=archived").json()["items"]}
+    assert closed_case["id"] not in inv_active
+    assert closed_case["id"] in inv_archived
+    assert client.get(f"/api/cases/{closed_case['id']}").status_code == status.HTTP_200_OK
+    assert len(client.get(f"/api/cases/{closed_case['id']}/notes").json()) == 1
+    assert client.get(f"/api/reports/cases/{closed_case['id']}/pdf").status_code == status.HTTP_200_OK
+
+    # Unassigned investigator cannot access archived case
+    as_user(investigator_2)
+    assert client.get(f"/api/cases?archive_filter=archived").json()["total"] == 0
+    assert client.get(f"/api/cases/{closed_case['id']}").status_code == status.HTTP_404_NOT_FOUND
+
+    # Admin unarchives -> returns to Active Cases still as closed, then can be reopened
+    as_user(admin_user)
+    unarch_res = client.post(f"/api/cases/{closed_case['id']}/unarchive")
+    assert unarch_res.status_code == status.HTTP_200_OK
+    assert unarch_res.json()["status"] == "closed"
+    assert unarch_res.json()["archived_at"] is None
+    assert client.post(f"/api/cases/{closed_case['id']}/unarchive").status_code == status.HTTP_400_BAD_REQUEST
+
+    reopen_ok = client.patch(f"/api/cases/{closed_case['id']}/status", json={"status": "in_progress"})
+    assert reopen_ok.status_code == status.HTTP_200_OK
+    assert reopen_ok.json()["status"] == "in_progress"
+
+    # Audit events & full hash chain remain valid
+    actions = {item["action"] for item in client.get("/api/audit?limit=50").json()["items"]}
+    assert "CASE_ARCHIVED" in actions
+    assert "CASE_UNARCHIVED" in actions
+    assert verify_audit_log_chain(db_session)["status"] == "valid"
+
+
+def test_case_numbering_and_dashboard_exclude_archived_collisions(
+    client, as_user, admin_user, investigator_1
+):
+    as_user(admin_user)
+    c1 = client.post("/api/cases", json={"title": "Case One"}).json()
+    c2 = client.post("/api/cases", json={"title": "Case Two"}).json()
+    assert c1["case_number"].endswith("-001")
+    assert c2["case_number"].endswith("-002")
+
+    client.post(f"/api/cases/{c1['id']}/assignments", json={"investigator_id": str(investigator_1["id"])})
+    client.patch(f"/api/cases/{c1['id']}/status", json={"status": "closed"})
+    client.post(f"/api/cases/{c1['id']}/archive", json={"reason": "Administrative Closure"})
+
+    # Preview and auto-allocated next case number must not collide with archived c1 (-001) or c2 (-002)
+    next_num = client.get("/api/cases/next-number").json()["next_case_number"]
+    assert next_num.endswith("-003")
+    c3 = client.post("/api/cases", json={"title": "Case Three"}).json()
+    assert c3["case_number"].endswith("-003")
+
+    # Dashboard stats exclude archived cases from active closed_cases & expose archived_cases
+    admin_stats = client.get("/api/dashboard/stats").json()
+    assert admin_stats["total_cases"] == 2
+    assert admin_stats["open_cases"] == 2
+    assert admin_stats["closed_cases"] == 0
+    assert admin_stats["archived_cases"] == 1
+
+    as_user(investigator_1)
+    inv_stats = client.get("/api/dashboard/stats").json()
+    assert inv_stats["total_cases"] == 0
+    assert inv_stats["closed_cases"] == 0
+    assert inv_stats["archived_cases"] == 1
+
+
+def test_archive_blocks_mismatched_and_unavailable_evidence_and_supports_cycles(
+    client, as_user, admin_user, db_session, monkeypatch
+):
+    import hashlib
+    from src.entities.models import Evidence, VerificationHistory
+    from src.evidence import service as evidence_service
+    from src.evidence.storage import StorageFileNotFoundError
+    from src.audit.service import verify_audit_log_chain
+
+    good_bytes = b"good-evidence-content"
+    good_hash = hashlib.sha256(good_bytes).hexdigest()
+
+    as_user(admin_user)
+    c = client.post("/api/cases", json={"title": "Integrity Gate Case"}).json()
+    client.patch(f"/api/cases/{c['id']}/status", json={"status": "closed"})
+
+    # 1. Case with NO evidence archives cleanly with empty summary
+    empty_arch = client.post(
+        f"/api/cases/{c['id']}/archive",
+        json={"reason": "Other", "custom_reason": "Closed with no physical or digital evidence"},
+    )
+    assert empty_arch.status_code == status.HTTP_200_OK
+    assert "No registered evidence" in empty_arch.json()["archive_integrity_summary"]["summary_text"]
+    assert empty_arch.json()["archive_reason"] == "Closed with no physical or digital evidence"
+
+    # Unarchive -> clears current archive metadata, preserves audit log, allows re-archive
+    unarch = client.post(f"/api/cases/{c['id']}/unarchive")
+    assert unarch.status_code == status.HTTP_200_OK
+    assert unarch.json()["archived_at"] is None
+    assert unarch.json()["archive_reason"] is None
+    assert unarch.json()["archive_integrity_summary"] is None
+
+    # Register an evidence item directly in DB
+    ev = Evidence(
+        evidence_number="EV-GATE-001",
+        case_id=__import__("uuid").UUID(c["id"]),
+        original_filename="capture.pcap",
+        file_type="application/octet-stream",
+        file_size=len(good_bytes),
+        storage_path="cases/gate/capture.pcap",
+        sha256_hash=good_hash,
+        collected_by=admin_user["id"],
+        collected_at=__import__("datetime").datetime(2026, 12, 2, 10, 0, 0),
+        registered_by=admin_user["id"],
+        current_custodian=admin_user["id"],
+    )
+    db_session.add(ev)
+    db_session.commit()
+
+    # 2. Mismatched evidence blocks archiving (409)
+    monkeypatch.setattr(evidence_service.storage_service, "download_file", lambda *a, **kw: b"tampered-bytes")
+    mismatch_res = client.post(
+        f"/api/cases/{c['id']}/archive",
+        json={"reason": "Retained for Future Reference"},
+    )
+    assert mismatch_res.status_code == status.HTTP_409_CONFLICT
+    assert mismatch_res.json()["detail"]["summary"]["mismatched_count"] == 1
+    assert mismatch_res.json()["detail"]["issues"][0]["status"] == "mismatched"
+    assert client.get(f"/api/cases/{c['id']}").json()["archived_at"] is None
+
+    # Retry with same mismatched bytes does NOT duplicate VerificationHistory
+    verif_count_before = db_session.query(VerificationHistory).filter(VerificationHistory.evidence_id == ev.id).count()
+    retry_res = client.post(
+        f"/api/cases/{c['id']}/archive",
+        json={"reason": "Retained for Future Reference"},
+    )
+    assert retry_res.status_code == status.HTTP_409_CONFLICT
+    verif_count_after = db_session.query(VerificationHistory).filter(VerificationHistory.evidence_id == ev.id).count()
+    assert verif_count_after == verif_count_before
+
+    # 3. Unavailable evidence blocks archiving (409)
+    def raise_missing(*a, **kw):
+        raise StorageFileNotFoundError("missing")
+
+    monkeypatch.setattr(evidence_service.storage_service, "download_file", raise_missing)
+    missing_res = client.post(
+        f"/api/cases/{c['id']}/archive",
+        json={"reason": "Retained for Future Reference"},
+    )
+    assert missing_res.status_code == status.HTTP_409_CONFLICT
+    assert missing_res.json()["detail"]["summary"]["unavailable_count"] == 1
+    assert missing_res.json()["detail"]["issues"][0]["status"] == "unavailable"
+
+    # 4. Once evidence matches registered SHA-256, archiving succeeds
+    monkeypatch.setattr(evidence_service.storage_service, "download_file", lambda *a, **kw: good_bytes)
+    ok_res = client.post(
+        f"/api/cases/{c['id']}/archive",
+        json={"reason": "Retained for Future Reference"},
+    )
+    assert ok_res.status_code == status.HTTP_200_OK
+    assert ok_res.json()["archive_integrity_summary"]["verified_count"] == 1
+
+    # 5. Archived case PDF generates cleanly & audit chain remains valid across repeated cycles
+    pdf_res = client.get(f"/api/reports/cases/{c['id']}/pdf")
+    assert pdf_res.status_code == status.HTTP_200_OK
+    assert pdf_res.content.startswith(b"%PDF-")
+
+    archived_events = [
+        item for item in client.get("/api/audit?action=CASE_ARCHIVED").json()["items"]
+        if item["entity_id"] == c["id"]
+    ]
+    assert len(archived_events) == 2
+    assert verify_audit_log_chain(db_session)["status"] == "valid"

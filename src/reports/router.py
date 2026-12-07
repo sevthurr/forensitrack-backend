@@ -1,12 +1,53 @@
 from uuid import UUID
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Request, Response
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
-from src.auth.dependencies import get_current_user
+from src.auth.dependencies import get_current_user, require_administrator
 from src.database.core import get_db
-from src.reports.service import generate_case_pdf_report
+from src.rate_limiting import limiter
+from src.reports.schemas import BulkCaseReportRequest
+from src.reports.service import generate_bulk_cases_report, generate_case_pdf_report
 
 router = APIRouter(prefix="/api/reports", tags=["Reports"])
+
+
+@router.post("/cases/bulk")
+@limiter.limit("3/minute")
+def export_bulk_case_reports(
+    request: Request,
+    payload: BulkCaseReportRequest,
+    current_admin: dict = Depends(require_administrator),
+    db: Session = Depends(get_db),
+):
+    """
+    Administrator-only endpoint to generate either a combined PDF or a ZIP
+    archive containing individual case PDF reports (maximum 25 cases per request).
+    """
+    tmp_file, filename, media_type, _ = generate_bulk_cases_report(
+        db=db,
+        payload=payload,
+        current_admin=current_admin,
+    )
+
+    def _stream_file():
+        try:
+            while True:
+                chunk = tmp_file.read(65536)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            tmp_file.close()
+
+    return StreamingResponse(
+        _stream_file(),
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @router.get("/cases/{case_id}/pdf")

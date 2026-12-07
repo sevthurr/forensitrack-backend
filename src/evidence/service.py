@@ -18,6 +18,7 @@ from src.entities.models import (
     CaseAssignment,
     Profile,
     VerificationHistory,
+    utc_now,
 )
 from src.audit.service import record_audit
 from src.cases.service import ensure_case_open, get_case, transition_case_to_in_progress_if_open
@@ -688,6 +689,129 @@ def verify_stored_file(db: Session, evidence_id: UUID, current_user: dict) -> di
         "verified_by": current_user["id"],
         "verified_by_name": verifier.full_name if verifier else None,
         "verified_at": verification.verified_at,
+    }
+
+
+def verify_case_evidence_for_archive(
+    db: Session,
+    case_id: UUID,
+    current_admin: dict,
+) -> dict:
+    """
+    Verifies all registered evidence files for a case against their registered
+    SHA-256 hashes prior to archiving, without holding DB row locks during slow
+    object-storage downloads and without duplicating identical verification rows.
+    """
+    evidence_items = (
+        db.execute(
+            select(Evidence)
+            .where(Evidence.case_id == case_id)
+            .order_by(Evidence.created_at.asc())
+        )
+        .scalars()
+        .all()
+    )
+
+    verified_count = 0
+    mismatched_count = 0
+    unavailable_count = 0
+    issues: list[dict[str, str]] = []
+    did_write_history = False
+
+    for ev in evidence_items:
+        active_path = _active_storage_path(ev)
+        latest_verif = db.execute(
+            select(VerificationHistory)
+            .where(
+                VerificationHistory.evidence_id == ev.id,
+                VerificationHistory.verification_method == "stored_file",
+            )
+            .order_by(desc(VerificationHistory.verified_at))
+            .limit(1)
+        ).scalar_one_or_none()
+
+        try:
+            file_bytes = storage_service.download_file(active_path)
+            computed_hash = compute_sha256_chunked(file_bytes)
+            del file_bytes  # Release buffer immediately for Render Free memory safety
+        except (StorageFileNotFoundError, StorageError) as exc:
+            unavailable_count += 1
+            reason_code = "FILE_NOT_FOUND" if isinstance(exc, StorageFileNotFoundError) else "STORAGE_ERROR"
+            issues.append(
+                {
+                    "evidence_id": str(ev.id),
+                    "evidence_number": ev.evidence_number,
+                    "filename": ev.original_filename,
+                    "status": "unavailable",
+                    "detail": f"{reason_code}: Evidence file could not be retrieved from storage.",
+                }
+            )
+            continue
+
+        is_match = computed_hash == ev.sha256_hash.lower()
+        if is_match:
+            verified_count += 1
+        else:
+            mismatched_count += 1
+            issues.append(
+                {
+                    "evidence_id": str(ev.id),
+                    "evidence_number": ev.evidence_number,
+                    "filename": ev.original_filename,
+                    "status": "mismatched",
+                    "detail": "Stored file SHA-256 does not match registered hash.",
+                }
+            )
+
+        # Avoid duplicate verification history & audit entries on archive retries
+        already_recorded_same = (
+            latest_verif is not None
+            and latest_verif.is_match == is_match
+            and (latest_verif.computed_hash or "").lower() == computed_hash
+        )
+        if not already_recorded_same:
+            verification = VerificationHistory(
+                evidence_id=ev.id,
+                verification_method="stored_file",
+                computed_hash=computed_hash,
+                is_match=is_match,
+                verified_by=current_admin["id"],
+            )
+            db.add(verification)
+            db.flush()
+            record_audit(
+                db=db,
+                actor_id=current_admin["id"],
+                action="EVIDENCE_VERIFIED_STORED",
+                entity_type="EVIDENCE",
+                entity_id=ev.id,
+                details={
+                    "verification_id": str(verification.id),
+                    "match_result": "MATCH" if is_match else "MISMATCH",
+                    "is_match": is_match,
+                    "computed_hash": computed_hash,
+                    "registered_hash": ev.sha256_hash,
+                    "context": "pre_archive_verification",
+                },
+            )
+            did_write_history = True
+
+    if did_write_history:
+        db.commit()
+
+    total_count = len(evidence_items)
+    summary_text = f"{verified_count} Verified · {mismatched_count} Mismatched · {unavailable_count} Unavailable"
+    if total_count == 0:
+        summary_text = "0 Verified · 0 Mismatched · 0 Unavailable (No registered evidence)"
+
+    return {
+        "verified_count": verified_count,
+        "mismatched_count": mismatched_count,
+        "unavailable_count": unavailable_count,
+        "total_count": total_count,
+        "summary_text": summary_text,
+        "verified_at": utc_now().isoformat(),
+        "issues": issues,
     }
 
 

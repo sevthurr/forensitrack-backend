@@ -2,14 +2,15 @@ import hashlib
 import json
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from uuid import UUID
-from typing import Any
+from typing import Any, Literal
 from fastapi import HTTPException, status
-from sqlalchemy import select, func, desc, text
+from sqlalchemy import String, and_, asc, cast, desc, exists, func, not_, or_, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
-from src.entities.models import AuditChainMetadata, AuditLog, Profile, utc_now
+from src.entities.models import AuditChainMetadata, AuditLog, AuditLogArchive, Profile, utc_now
 
 HASH_FORMAT_VERSION = "sha256-v1"
 GENESIS_PREV_HASH = "0" * 64
@@ -205,6 +206,114 @@ def _collect_detail_user_uuids(details: dict[str, Any] | None) -> list[UUID]:
     return found
 
 
+_ACTION_LABELS: dict[str, str] = {
+    "USER_LOGIN": "User Signed In",
+    "USER_LOGOUT": "User Signed Out",
+    "PASSWORD_CHANGED": "Password Changed",
+    "ACCOUNT_SETUP_COMPLETED": "Account Setup Completed",
+    "ACCOUNT_ACTIVATED": "Account Activated",
+    "MFA_ENROLLED": "MFA Enrolled",
+    "MFA_VERIFIED": "MFA Verified",
+    "MFA_RESET": "MFA Reset",
+    "CASE_CREATED": "Case Created",
+    "CASE_UPDATED": "Case Updated",
+    "CASE_STATUS_CHANGED": "Case Status Changed",
+    "CASE_ARCHIVED": "Case Archived",
+    "CASE_UNARCHIVED": "Case Unarchived",
+    "INVESTIGATOR_ASSIGNED": "Investigator Assigned",
+    "INVESTIGATOR_UNASSIGNED": "Investigator Unassigned",
+    "CASE_NOTE_ADDED": "Case Note Added",
+    "EVIDENCE_REGISTERED": "Evidence Registered",
+    "EVIDENCE_PREVIEWED": "Evidence Previewed",
+    "EVIDENCE_DOWNLOADED": "Evidence Downloaded",
+    "EVIDENCE_VERIFIED_STORED": "Evidence Verified (Stored)",
+    "EVIDENCE_VERIFIED_UPLOAD": "Evidence Verified (Upload)",
+    "EVIDENCE_INTEGRITY_MISMATCH": "Evidence Integrity Mismatch",
+    "EVIDENCE_VERIFICATION_FAILED": "Evidence Verification Failed",
+    "EVIDENCE_ACCESS_FAILED": "Evidence Access Failed",
+    "EVIDENCE_FORENSIC_EXAMINATION_DOWNLOAD": "Forensic Examination Download",
+    "EVIDENCE_ARCHIVE_INITIALIZED": "Protected Archive Initialized",
+    "EVIDENCE_RECOVERED": "Evidence Recovered",
+    "EVIDENCE_RECOVERY_FAILED": "Evidence Recovery Failed",
+    "INITIAL_CUSTODY_RECORDED": "Initial Custody Recorded",
+    "CUSTODY_TRANSFER": "Custody Transferred",
+    "USER_INVITED": "User Invited",
+    "INVITATION_RESENT": "Invitation Resent",
+    "USER_CREATED": "User Created",
+    "USER_UPDATED": "User Updated",
+    "USER_STATUS_CHANGED": "User Status Changed",
+    "PROFILE_UPDATED": "Profile Updated",
+    "REPORT_GENERATED": "Case Report Generated",
+    "BULK_REPORT_GENERATED": "Bulk Case Reports Generated",
+    "AUDIT_LOGS_ARCHIVED": "Audit Logs Archived",
+    "AUDIT_REPORT_GENERATED": "Audit Report Generated",
+}
+
+
+def format_action_label(action: str) -> str:
+    if action in _ACTION_LABELS:
+        return _ACTION_LABELS[action]
+    return " ".join(w.capitalize() for w in action.split("_") if w)
+
+
+def _normalize_utc_naive(dt: datetime) -> datetime:
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def _build_category_filter(category: str):
+    cat = category.strip().lower()
+    sec_cond = or_(
+        AuditLog.action.ilike("%LOGIN%"),
+        AuditLog.action.ilike("%LOGOUT%"),
+        AuditLog.action.ilike("%PASSWORD%"),
+        AuditLog.action.ilike("%SETUP%"),
+        AuditLog.action.ilike("%MFA%"),
+        AuditLog.action.ilike("%ACTIVATED%"),
+        func.upper(AuditLog.entity_type) == "AUTH",
+    )
+    verif_cond = AuditLog.action.ilike("%VERIF%")
+    custody_cond = AuditLog.action.ilike("%CUSTODY%")
+    evidence_cond = AuditLog.action.ilike("%EVIDENCE%")
+    case_cond = or_(
+        AuditLog.action.ilike("%CASE%"),
+        AuditLog.action.ilike("%INVESTIGATOR%"),
+    )
+    user_cond = or_(
+        AuditLog.action.ilike("%USER%"),
+        AuditLog.action.ilike("%PROFILE%"),
+        AuditLog.action.ilike("%INVITATION%"),
+    )
+
+    if cat == "security":
+        return sec_cond
+    if cat == "verification":
+        return and_(not_(sec_cond), verif_cond)
+    if cat == "custody":
+        return and_(not_(sec_cond), not_(verif_cond), custody_cond)
+    if cat == "evidence":
+        return and_(not_(sec_cond), not_(verif_cond), not_(custody_cond), evidence_cond)
+    if cat == "case":
+        return and_(
+            not_(sec_cond),
+            not_(verif_cond),
+            not_(custody_cond),
+            not_(evidence_cond),
+            case_cond,
+        )
+    if cat == "user":
+        return and_(
+            not_(sec_cond),
+            not_(verif_cond),
+            not_(custody_cond),
+            not_(evidence_cond),
+            not_(case_cond),
+            user_cond,
+        )
+    return None
+
+
 def list_audit_logs(
     db: Session,
     current_user: dict | None = None,
@@ -212,8 +321,12 @@ def list_audit_logs(
     action: str | None = None,
     entity_type: str | None = None,
     entity_id: UUID | None = None,
+    category: str | None = None,
+    search: str | None = None,
+    archive_scope: Literal["recent", "archived", "all"] = "recent",
     start_date: datetime | None = None,
     end_date: datetime | None = None,
+    sort_order: Literal["desc", "asc"] = "desc",
     skip: int = 0,
     limit: int = 50,
 ) -> tuple[int, list[dict]]:
@@ -261,17 +374,60 @@ def list_audit_logs(
         query = query.where(AuditLog.entity_type == entity_type.upper())
     if entity_id:
         query = query.where(AuditLog.entity_id == entity_id)
+    if category:
+        cat_filter = _build_category_filter(category)
+        if cat_filter is not None:
+            query = query.where(cat_filter)
+    is_archived_expr = exists(
+        select(1).where(AuditLogArchive.audit_log_id == AuditLog.id)
+    )
+    if archive_scope == "recent":
+        query = query.where(~is_archived_expr)
+    elif archive_scope == "archived":
+        query = query.where(is_archived_expr)
     if start_date:
-        query = query.where(AuditLog.created_at >= start_date)
+        query = query.where(AuditLog.created_at >= _normalize_utc_naive(start_date))
     if end_date:
-        query = query.where(AuditLog.created_at <= end_date)
+        query = query.where(AuditLog.created_at <= _normalize_utc_naive(end_date))
+    if search and search.strip():
+        q = search.strip()
+        pattern = f"%{q}%"
+        q_lower = q.lower()
+        matching_actions = [
+            act_key
+            for act_key, act_label in _ACTION_LABELS.items()
+            if q_lower in act_label.lower()
+        ]
+        search_conditions = [
+            AuditLog.action.ilike(pattern),
+            AuditLog.entity_type.ilike(pattern),
+            cast(AuditLog.id, String).ilike(pattern),
+            cast(AuditLog.entity_id, String).ilike(pattern),
+            Profile.full_name.ilike(pattern),
+            cast(AuditLog.details, String).ilike(pattern),
+        ]
+        if matching_actions:
+            search_conditions.append(AuditLog.action.in_(matching_actions))
+        query = query.where(or_(*search_conditions))
 
     # Count total
     count_query = select(func.count()).select_from(query.subquery())
     total = db.scalar(count_query) or 0
 
-    # Paginate and order by created_at desc
-    paged_query = query.order_by(desc(AuditLog.created_at)).offset(skip).limit(limit)
+    # Paginate with deterministic timestamp + sequence + id ordering
+    if sort_order == "asc":
+        order_clauses = (
+            asc(AuditLog.created_at),
+            asc(AuditLog.sequence_number),
+            asc(AuditLog.id),
+        )
+    else:
+        order_clauses = (
+            desc(AuditLog.created_at),
+            desc(AuditLog.sequence_number),
+            desc(AuditLog.id),
+        )
+    paged_query = query.order_by(*order_clauses).offset(skip).limit(limit)
     rows = db.execute(paged_query).mappings().all()
 
     # Resolve user names only for explicit user-ID fields present in authorized rows
@@ -301,6 +457,102 @@ def list_audit_logs(
         }
         items.append(item)
     return total, items
+
+
+def archive_audit_logs(
+    db: Session,
+    cutoff_date: date,
+    current_admin: dict,
+) -> dict[str, Any]:
+    """
+    Marks all unarchived audit_logs strictly before cutoff_date (00:00:00 UTC) as
+    archived by inserting metadata rows into public.audit_log_archives.
+    Original audit_logs rows, SHA-256 hashes, sequences, and timestamps are untouched.
+    """
+    cutoff_at = datetime(cutoff_date.year, cutoff_date.month, cutoff_date.day, 0, 0, 0)
+    is_archived_expr = exists(
+        select(1).where(AuditLogArchive.audit_log_id == AuditLog.id)
+    )
+    target_ids = db.execute(
+        select(AuditLog.id)
+        .where(AuditLog.created_at < cutoff_at, ~is_archived_expr)
+        .order_by(asc(AuditLog.created_at), asc(AuditLog.id))
+    ).scalars().all()
+
+    if not target_ids:
+        return {
+            "archived_count": 0,
+            "cutoff_date": cutoff_date,
+            "cutoff_at": cutoff_at,
+            "audit_event_id": None,
+            "message": f"No unarchived audit records found before {cutoff_date.isoformat()}.",
+        }
+
+    now = utc_now()
+    dialect_name = db.bind.dialect.name if db.bind is not None else ""
+    if dialect_name == "postgresql":
+        rows_to_insert = [
+            {
+                "audit_log_id": log_id,
+                "archived_at": now,
+                "archived_by": current_admin["id"],
+                "cutoff_at": cutoff_at,
+            }
+            for log_id in target_ids
+        ]
+        stmt = (
+            pg_insert(AuditLogArchive)
+            .values(rows_to_insert)
+            .on_conflict_do_nothing(index_elements=["audit_log_id"])
+            .returning(AuditLogArchive.audit_log_id)
+        )
+        inserted_ids = db.execute(stmt).scalars().all()
+        archived_count = len(inserted_ids)
+    else:
+        for log_id in target_ids:
+            db.add(
+                AuditLogArchive(
+                    audit_log_id=log_id,
+                    archived_at=now,
+                    archived_by=current_admin["id"],
+                    cutoff_at=cutoff_at,
+                )
+            )
+        db.flush()
+        archived_count = len(target_ids)
+
+    if archived_count == 0:
+        db.rollback()
+        return {
+            "archived_count": 0,
+            "cutoff_date": cutoff_date,
+            "cutoff_at": cutoff_at,
+            "audit_event_id": None,
+            "message": f"No unarchived audit records found before {cutoff_date.isoformat()}.",
+        }
+
+    # Recorded AFTER inserting archive metadata so this event itself is never auto-archived
+    audit_entry = record_audit(
+        db=db,
+        actor_id=current_admin["id"],
+        action="AUDIT_LOGS_ARCHIVED",
+        entity_type="AUDIT",
+        entity_id=None,
+        details={
+            "cutoff_date": cutoff_date.isoformat(),
+            "cutoff_at_utc": cutoff_at.isoformat(),
+            "archived_count": archived_count,
+        },
+    )
+    db.commit()
+
+    return {
+        "archived_count": archived_count,
+        "cutoff_date": cutoff_date,
+        "cutoff_at": cutoff_at,
+        "audit_event_id": audit_entry.id,
+        "message": f"Archived {archived_count} audit record(s) created before {cutoff_date.isoformat()}.",
+    }
 
 
 def verify_audit_log_chain(

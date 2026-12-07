@@ -1,7 +1,7 @@
-from datetime import datetime
+from datetime import date, datetime
 from uuid import UUID
 from typing import Any, Literal
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class AuditLogResponse(BaseModel):
@@ -55,3 +55,34 @@ class AuditVerificationResponse(BaseModel):
     checkpoint_status: Literal["not_provided", "matched", "hash_mismatch", "truncated_tail"]
     first_failure: AuditIntegrityFailure | None = None
     trust_note: str
+
+
+class AuditArchiveRequest(BaseModel):
+    cutoff_date: date
+
+
+class AuditArchiveResponse(BaseModel):
+    archived_count: int
+    cutoff_date: date
+    cutoff_at: datetime
+    audit_event_id: UUID | None = None
+    message: str
+
+
+class AuditReportRequest(BaseModel):
+    include_recent: bool = True
+    include_archived: bool = False
+    use_date_range: bool = False
+    start_date: date | None = None
+    end_date: date | None = None
+
+    @model_validator(mode="after")
+    def validate_scope_and_dates(self) -> "AuditReportRequest":
+        if not self.include_recent and not self.include_archived:
+            raise ValueError("Select at least one log scope (Recent Logs or Archived Logs).")
+        if self.use_date_range:
+            if self.start_date is None or self.end_date is None:
+                raise ValueError("Both From and To dates are required when filtering by custom date range.")
+            if self.start_date > self.end_date:
+                raise ValueError("From date cannot be later than To date.")
+        return self

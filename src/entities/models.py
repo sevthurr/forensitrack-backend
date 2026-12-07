@@ -52,11 +52,16 @@ class Case(Base):
     description = Column(Text, nullable=True)
     status = Column(Text, nullable=False, default="open", index=True)
     created_by = Column(PG_UUID(as_uuid=True), ForeignKey("profiles.id"), nullable=False)
+    archived_at = Column(DateTime, nullable=True, index=True)
+    archived_by = Column(PG_UUID(as_uuid=True), ForeignKey("profiles.id"), nullable=True)
+    archive_reason = Column(Text, nullable=True)
+    archive_integrity_summary = Column(JSON, nullable=True)
     created_at = Column(DateTime, nullable=False, default=utc_now)
     updated_at = Column(DateTime, nullable=False, default=utc_now, onupdate=utc_now)
 
     # Relationships
     creator = relationship("Profile", back_populates="created_cases", foreign_keys=[created_by])
+    archiver = relationship("Profile", foreign_keys=[archived_by])
     assignments = relationship("CaseAssignment", back_populates="case", cascade="all, delete-orphan")
     evidence_items = relationship("Evidence", back_populates="case", cascade="all, delete-orphan")
     notes = relationship("CaseNote", back_populates="case", cascade="all, delete-orphan")
@@ -218,3 +223,37 @@ class AuditChainMetadata(Base):
     hash_version = Column(Text, nullable=False, default="sha256-v1")
     legacy_unchained_baseline = Column(BigInteger, nullable=False, default=0)
     initialized_at = Column(DateTime, nullable=False, default=utc_now)
+
+
+class AuditLogArchive(Base):
+    __tablename__ = "audit_log_archives"
+
+    audit_log_id = Column(PG_UUID(as_uuid=True), ForeignKey("audit_logs.id"), primary_key=True)
+    archived_at = Column(DateTime, nullable=False, default=utc_now, index=True)
+    archived_by = Column(PG_UUID(as_uuid=True), ForeignKey("profiles.id"), nullable=False)
+    cutoff_at = Column(DateTime, nullable=False)
+
+    audit_log = relationship("AuditLog", foreign_keys=[audit_log_id])
+    archiver = relationship("Profile", foreign_keys=[archived_by])
+
+
+class UserNotificationCursor(Base):
+    __tablename__ = "user_notification_cursors"
+
+    user_id = Column(PG_UUID(as_uuid=True), ForeignKey("profiles.id", ondelete="CASCADE"), primary_key=True)
+    nav_section = Column(Text, primary_key=True)
+    last_read_at = Column(DateTime, nullable=False, default=utc_now)
+
+    user = relationship("Profile", foreign_keys=[user_id])
+
+
+class UserEntityNotificationCursor(Base):
+    __tablename__ = "user_entity_notification_cursors"
+
+    user_id = Column(PG_UUID(as_uuid=True), ForeignKey("profiles.id", ondelete="CASCADE"), primary_key=True)
+    entity_type = Column(Text, primary_key=True)
+    entity_id = Column(PG_UUID(as_uuid=True), primary_key=True)
+    sub_key = Column(Text, primary_key=True)
+    last_read_at = Column(DateTime, nullable=False, default=utc_now)
+
+    user = relationship("Profile", foreign_keys=[user_id])

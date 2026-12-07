@@ -29,6 +29,7 @@ class DashboardStatsResponse(BaseModel):
     open_cases: int
     in_progress_cases: int
     closed_cases: int
+    archived_cases: int = 0
     total_evidence: int
     cases_by_status: list[StatusCount]
     evidence_by_type: list[FileTypeCount]

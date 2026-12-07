@@ -9,9 +9,11 @@ def get_dashboard_statistics(db: Session, current_user: dict) -> dict:
     user_id = current_user["id"]
 
     if is_admin:
-        # 1. Cases by status (Admin: all cases)
+        # 1. Active (non-archived) cases by status (Admin: all active cases)
         status_rows = db.execute(
-            select(Case.status, func.count(Case.id)).group_by(Case.status)
+            select(Case.status, func.count(Case.id))
+            .where(Case.archived_at.is_(None))
+            .group_by(Case.status)
         ).all()
         status_counts = {r[0]: r[1] for r in status_rows}
 
@@ -19,6 +21,9 @@ def get_dashboard_statistics(db: Session, current_user: dict) -> dict:
         open_cases = status_counts.get("open", 0)
         in_progress_cases = status_counts.get("in_progress", 0)
         closed_cases = status_counts.get("closed", 0)
+        archived_cases = db.scalar(
+            select(func.count(Case.id)).where(Case.archived_at.is_not(None))
+        ) or 0
 
         # 2. Evidence counts and group by type
         total_evidence = db.scalar(select(func.count(Evidence.id))) or 0
@@ -56,7 +61,7 @@ def get_dashboard_statistics(db: Session, current_user: dict) -> dict:
 
         status_rows = db.execute(
             select(Case.status, func.count(Case.id))
-            .where(Case.id.in_(assigned_case_ids_subquery))
+            .where(Case.id.in_(assigned_case_ids_subquery), Case.archived_at.is_(None))
             .group_by(Case.status)
         ).all()
         status_counts = {r[0]: r[1] for r in status_rows}
@@ -65,6 +70,12 @@ def get_dashboard_statistics(db: Session, current_user: dict) -> dict:
         open_cases = status_counts.get("open", 0)
         in_progress_cases = status_counts.get("in_progress", 0)
         closed_cases = status_counts.get("closed", 0)
+        archived_cases = db.scalar(
+            select(func.count(Case.id)).where(
+                Case.id.in_(assigned_case_ids_subquery),
+                Case.archived_at.is_not(None),
+            )
+        ) or 0
 
         total_evidence = db.scalar(
             select(func.count(Evidence.id)).where(Evidence.case_id.in_(assigned_case_ids_subquery))
@@ -115,6 +126,7 @@ def get_dashboard_statistics(db: Session, current_user: dict) -> dict:
         "open_cases": open_cases,
         "in_progress_cases": in_progress_cases,
         "closed_cases": closed_cases,
+        "archived_cases": archived_cases,
         "total_evidence": total_evidence,
         "cases_by_status": cases_by_status,
         "evidence_by_type": evidence_by_type,

@@ -1,12 +1,14 @@
 from uuid import UUID
-from typing import Annotated
+from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
 from src.auth.dependencies import get_current_user, require_administrator
 from src.database.core import get_db
 from src.cases.schemas import (
+    CaseArchiveRequest,
     CaseCreate,
+    CaseNextNumberResponse,
     CaseUpdate,
     CaseStatusUpdate,
     CaseAssignmentCreate,
@@ -18,9 +20,12 @@ from src.cases.schemas import (
     CaseNoteResponse,
 )
 from src.cases.service import (
+    archive_case as service_archive_case,
     create_case as service_create_case,
     list_cases as service_list_cases,
     get_case_detail,
+    preview_next_case_number,
+    unarchive_case as service_unarchive_case,
     update_case as service_update_case,
     update_case_status as service_update_case_status,
     assign_investigator as service_assign_investigator,
@@ -32,6 +37,15 @@ from src.cases.service import (
 )
 
 router = APIRouter(prefix="/api/cases", tags=["Cases"])
+
+
+@router.get("/next-number", response_model=CaseNextNumberResponse)
+def get_next_case_number(
+    current_admin: dict = Depends(require_administrator),
+    db: Session = Depends(get_db),
+):
+    """Preview the next unique case number across active and archived cases."""
+    return {"next_case_number": preview_next_case_number(db)}
 
 
 @router.post("", response_model=CaseResponse, status_code=status.HTTP_201_CREATED)
@@ -50,6 +64,10 @@ def create_case(
 def list_cases(
     search: str | None = Query(None, description="Search cases by number or title"),
     status: str | None = Query(None, description="Filter by status: open, in_progress, closed"),
+    archive_filter: Literal["active", "archived", "all"] = Query(
+        "active",
+        description="Filter by archive state: active (unarchived), archived, or all",
+    ),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=100),
     current_user: dict = Depends(get_current_user),
@@ -64,6 +82,7 @@ def list_cases(
         current_user=current_user,
         search=search,
         case_status=status,
+        archive_filter=archive_filter,
         skip=skip,
         limit=limit,
     )
@@ -119,6 +138,32 @@ def update_case_status(
     Administrators can set any status; assigned investigators can move an open case to in_progress.
     """
     return service_update_case_status(db=db, case_id=case_id, status_data=status_data, current_admin=current_user)
+
+
+@router.post("/{case_id}/archive", response_model=CaseResponse)
+def archive_case(
+    case_id: UUID,
+    archive_data: CaseArchiveRequest,
+    current_admin: dict = Depends(require_administrator),
+    db: Session = Depends(get_db),
+):
+    """Archive a closed investigation case with reason and evidence integrity verification."""
+    return service_archive_case(
+        db=db,
+        case_id=case_id,
+        archive_data=archive_data,
+        current_admin=current_admin,
+    )
+
+
+@router.post("/{case_id}/unarchive", response_model=CaseResponse)
+def unarchive_case(
+    case_id: UUID,
+    current_admin: dict = Depends(require_administrator),
+    db: Session = Depends(get_db),
+):
+    """Restore an archived case back to Active Cases as Closed (Administrators only)."""
+    return service_unarchive_case(db=db, case_id=case_id, current_admin=current_admin)
 
 
 @router.post("/{case_id}/assignments", response_model=AssignedInvestigatorResponse, status_code=status.HTTP_201_CREATED)

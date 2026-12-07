@@ -601,3 +601,398 @@ def test_case_note_added_audit_records_real_note_uuid_atomically(
     with pytest.raises(RuntimeError):
         client.post(f"/api/cases/{case['id']}/notes", json={"content": "Should roll back"})
     assert db_session.query(CaseNote).filter(CaseNote.content == "Should roll back").count() == 0
+
+
+def _record_dated_audit(db_session, monkeypatch, created_at: datetime, **kwargs):
+    from src.audit import service as audit_service
+
+    with monkeypatch.context() as m:
+        m.setattr(audit_service, "utc_now", lambda: created_at)
+        return audit_service.record_audit(db_session, **kwargs)
+
+
+def test_unarchived_logs_shown_regardless_of_age_and_admin_archive_flow(
+    client, as_user, admin_user, investigator_1, db_session, monkeypatch
+):
+    from src.entities.models import AuditLogArchive
+    from src.audit.service import verify_audit_log_chain
+
+    old_log_1 = _record_dated_audit(
+        db_session,
+        monkeypatch,
+        datetime(2026, 10, 15, 9, 30, 0),
+        actor_id=admin_user["id"],
+        action="CASE_CREATED",
+        entity_type="CASE",
+        details={"tag": "october-15"},
+    )
+    old_log_2 = _record_dated_audit(
+        db_session,
+        monkeypatch,
+        datetime(2026, 10, 31, 23, 59, 59),
+        actor_id=investigator_1["id"],
+        action="EVIDENCE_REGISTERED",
+        entity_type="EVIDENCE",
+        details={"tag": "october-31-end"},
+    )
+    boundary_log = _record_dated_audit(
+        db_session,
+        monkeypatch,
+        datetime(2026, 11, 1, 0, 0, 0),
+        actor_id=admin_user["id"],
+        action="CASE_UPDATED",
+        entity_type="CASE",
+        details={"tag": "november-1-start"},
+    )
+    recent_log = _record_dated_audit(
+        db_session,
+        monkeypatch,
+        datetime(2026, 12, 5, 14, 0, 0),
+        actor_id=admin_user["id"],
+        action="USER_LOGIN",
+        entity_type="AUTH",
+        details={"tag": "december-5"},
+    )
+    db_session.commit()
+
+    orig_hashes = {
+        row.id: (row.entry_hash, row.sequence_number, row.created_at)
+        for row in db_session.query(AuditLog).all()
+    }
+
+    # Before archiving, all 4 unarchived records appear regardless of age (no 30-day cutoff)
+    as_user(admin_user)
+    before_res = client.get("/api/audit?limit=50").json()
+    assert before_res["total"] == 4
+
+    # Investigator cannot archive
+    as_user(investigator_1)
+    inv_archive = client.post("/api/audit/archive", json={"cutoff_date": "2026-11-01"})
+    assert inv_archive.status_code == status.HTTP_403_FORBIDDEN
+
+    # Admin archives records created before 2026-11-01
+    as_user(admin_user)
+    arch_res = client.post("/api/audit/archive", json={"cutoff_date": "2026-11-01"})
+    assert arch_res.status_code == status.HTTP_200_OK
+    arch_data = arch_res.json()
+    assert arch_data["archived_count"] == 2
+    assert arch_data["audit_event_id"] is not None
+
+    # Main table now hides the 2 archived logs, keeps boundary + recent + new AUDIT_LOGS_ARCHIVED
+    after_res = client.get("/api/audit?limit=50").json()
+    after_ids = {item["id"] for item in after_res["items"]}
+    assert str(old_log_1.id) not in after_ids
+    assert str(old_log_2.id) not in after_ids
+    assert str(boundary_log.id) in after_ids
+    assert str(recent_log.id) in after_ids
+    assert str(arch_data["audit_event_id"]) in after_ids
+    assert after_res["total"] == 3
+
+    # Original audit_logs rows remain untouched in DB
+    for row in db_session.query(AuditLog).all():
+        if row.id in orig_hashes:
+            assert (row.entry_hash, row.sequence_number, row.created_at) == orig_hashes[row.id]
+
+    # Duplicate archive metadata is prevented on repeat call
+    repeat_res = client.post("/api/audit/archive", json={"cutoff_date": "2026-11-01"})
+    assert repeat_res.status_code == status.HTTP_200_OK
+    assert repeat_res.json()["archived_count"] == 0
+    assert db_session.query(AuditLogArchive).count() == 2
+
+    # Full-history integrity verification still checks all 5 records (archived + unarchived)
+    verification = verify_audit_log_chain(db_session)
+    assert verification["status"] == "valid"
+    assert verification["total_records"] == 5
+
+
+def test_audit_pdf_report_scopes_date_range_and_rbac(
+    client, as_user, admin_user, investigator_1, db_session, monkeypatch
+):
+    from src.reports import service as reports_service
+
+    _record_dated_audit(
+        db_session,
+        monkeypatch,
+        datetime(2026, 10, 10, 8, 0, 0),
+        actor_id=admin_user["id"],
+        action="CASE_CREATED",
+        entity_type="CASE",
+        details={"tag": "arch-oct10"},
+    )
+    _record_dated_audit(
+        db_session,
+        monkeypatch,
+        datetime(2026, 10, 20, 15, 0, 0),
+        actor_id=investigator_1["id"],
+        action="CASE_NOTE_ADDED",
+        entity_type="CASE",
+        details={"tag": "arch-oct20"},
+    )
+    _record_dated_audit(
+        db_session,
+        monkeypatch,
+        datetime(2026, 11, 5, 10, 0, 0),
+        actor_id=admin_user["id"],
+        action="EVIDENCE_VERIFIED_STORED",
+        entity_type="EVIDENCE",
+        details={"tag": "recent-nov05"},
+    )
+    _record_dated_audit(
+        db_session,
+        monkeypatch,
+        datetime(2026, 11, 10, 23, 59, 59),
+        actor_id=admin_user["id"],
+        action="USER_LOGIN",
+        entity_type="AUTH",
+        details={"tag": "recent-nov10-end"},
+    )
+    db_session.commit()
+
+    # Archive October records
+    as_user(admin_user)
+    assert client.post("/api/audit/archive", json={"cutoff_date": "2026-11-01"}).json()["archived_count"] == 2
+
+    # Investigator cannot generate system-wide audit report
+    as_user(investigator_1)
+    inv_rep = client.post(
+        "/api/audit/report/pdf",
+        json={"include_recent": True, "include_archived": False, "use_date_range": False},
+    )
+    assert inv_rep.status_code == status.HTTP_403_FORBIDDEN
+
+    as_user(admin_user)
+
+    # Validation: neither scope selected
+    bad_scope = client.post(
+        "/api/audit/report/pdf",
+        json={"include_recent": False, "include_archived": False, "use_date_range": False},
+    )
+    assert bad_scope.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+
+    # Validation: custom date range missing dates or inverted
+    bad_dates = client.post(
+        "/api/audit/report/pdf",
+        json={
+            "include_recent": True,
+            "include_archived": False,
+            "use_date_range": True,
+            "start_date": "2026-11-10",
+            "end_date": "2026-11-01",
+        },
+    )
+    assert bad_dates.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+
+    # 1. Archived-only scope -> 2 records
+    arch_pdf = client.post(
+        "/api/audit/report/pdf",
+        json={"include_recent": False, "include_archived": True, "use_date_range": False},
+    )
+    assert arch_pdf.status_code == status.HTTP_200_OK
+    assert arch_pdf.headers["content-type"] == "application/pdf"
+    assert arch_pdf.content.startswith(b"%PDF-")
+
+    # 2. Recent-only + inclusive date range (2026-11-05 to 2026-11-10) -> 2 records
+    recent_range_pdf = client.post(
+        "/api/audit/report/pdf",
+        json={
+            "include_recent": True,
+            "include_archived": False,
+            "use_date_range": True,
+            "start_date": "2026-11-05",
+            "end_date": "2026-11-10",
+        },
+    )
+    assert recent_range_pdf.status_code == status.HTTP_200_OK
+    assert recent_range_pdf.content.startswith(b"%PDF-")
+
+    # 3. Combined scope (Recent + Archived) -> includes archived + recent + audit events
+    combined_pdf = client.post(
+        "/api/audit/report/pdf",
+        json={"include_recent": True, "include_archived": True, "use_date_range": False},
+    )
+    assert combined_pdf.status_code == status.HTTP_200_OK
+    assert combined_pdf.content.startswith(b"%PDF-")
+
+    # 4. Graceful empty result PDF
+    empty_pdf = client.post(
+        "/api/audit/report/pdf",
+        json={
+            "include_recent": True,
+            "include_archived": False,
+            "use_date_range": True,
+            "start_date": "2025-01-01",
+            "end_date": "2025-01-02",
+        },
+    )
+    assert empty_pdf.status_code == status.HTTP_200_OK
+    assert empty_pdf.content.startswith(b"%PDF-")
+
+    # Verify AUDIT_REPORT_GENERATED audit events logged with accurate exported_count (no silent truncation)
+    rep_logs = client.get("/api/audit?action=AUDIT_REPORT_GENERATED&sort_order=asc").json()
+    assert rep_logs["total"] == 4
+    counts = [item["details"]["exported_count"] for item in rep_logs["items"]]
+    assert counts == [2, 2, 7, 0]
+
+    # 5. Exceeding MAX_AUDIT_REPORT_RECORDS rejects cleanly instead of silently truncating
+    monkeypatch.setattr(reports_service, "MAX_AUDIT_REPORT_RECORDS", 2)
+    over_limit = client.post(
+        "/api/audit/report/pdf",
+        json={"include_recent": True, "include_archived": True, "use_date_range": False},
+    )
+    assert over_limit.status_code == status.HTTP_400_BAD_REQUEST
+    assert "exceeds the maximum limit" in over_limit.json()["detail"]
+
+
+def test_audit_server_side_pagination_over_200_records(client, as_user, admin_user, db_session, monkeypatch):
+    base_time = datetime(2026, 12, 1, 0, 0, 0)
+    for i in range(225):
+        _record_dated_audit(
+            db_session,
+            monkeypatch,
+            base_time + timedelta(minutes=i),
+            actor_id=admin_user["id"],
+            action="CASE_UPDATED",
+            entity_type="CASE",
+            details={"seq_index": i},
+        )
+    db_session.commit()
+
+    as_user(admin_user)
+    page1 = client.get("/api/audit?skip=0&limit=10&sort_order=desc").json()
+    page2 = client.get("/api/audit?skip=10&limit=10&sort_order=desc").json()
+    last_page = client.get("/api/audit?skip=220&limit=10&sort_order=desc").json()
+    asc_page1 = client.get("/api/audit?skip=0&limit=5&sort_order=asc").json()
+
+    assert page1["total"] == 225
+    assert len(page1["items"]) == 10
+    assert len(page2["items"]) == 10
+    assert len(last_page["items"]) == 5
+
+    assert page1["items"][0]["details"]["seq_index"] == 224
+    assert page1["items"][-1]["details"]["seq_index"] == 215
+    assert page2["items"][0]["details"]["seq_index"] == 214
+    assert last_page["items"][-1]["details"]["seq_index"] == 0
+    assert [item["details"]["seq_index"] for item in asc_page1["items"]] == [0, 1, 2, 3, 4]
+
+    verify_res = client.get("/api/audit/verify").json()
+    assert verify_res["status"] == "valid"
+    assert verify_res["total_records"] == 225
+
+
+def test_audit_search_category_and_investigator_scoping(
+    client, as_user, admin_user, investigator_1, investigator_2, db_session, monkeypatch
+):
+    _record_dated_audit(
+        db_session,
+        monkeypatch,
+        datetime(2026, 12, 2, 10, 0, 0),
+        actor_id=admin_user["id"],
+        action="USER_LOGIN",
+        entity_type="AUTH",
+        details={"note": "alpha-login"},
+    )
+    _record_dated_audit(
+        db_session,
+        monkeypatch,
+        datetime(2026, 12, 3, 10, 0, 0),
+        actor_id=investigator_1["id"],
+        action="EVIDENCE_REGISTERED",
+        entity_type="EVIDENCE",
+        details={"filename": "disk_image_bravo.dd"},
+    )
+    _record_dated_audit(
+        db_session,
+        monkeypatch,
+        datetime(2026, 12, 4, 10, 0, 0),
+        actor_id=investigator_2["id"],
+        action="CASE_NOTE_ADDED",
+        entity_type="CASE",
+        details={"secret": "inv2-only"},
+    )
+    db_session.commit()
+
+    as_user(admin_user)
+    assert client.get("/api/audit?category=security").json()["total"] == 1
+    assert client.get("/api/audit?search=User%20Signed%20In").json()["total"] == 1
+    assert client.get("/api/audit?category=evidence&search=bravo").json()["total"] == 1
+
+    # Investigator sees only personal unarchived records
+    as_user(investigator_1)
+    inv_res = client.get("/api/audit").json()
+    assert inv_res["total"] == 1
+    assert inv_res["items"][0]["actor_id"] == str(investigator_1["id"])
+    assert client.get("/api/audit?search=inv2-only").json()["total"] == 0
+    assert client.get(f"/api/audit?actor_id={admin_user['id']}").status_code == status.HTTP_403_FORBIDDEN
+
+
+def test_incremental_archive_cutoffs_preserve_existing_metadata(
+    client, as_user, admin_user, db_session, monkeypatch
+):
+    from src.entities.models import AuditLogArchive
+
+    nov_12 = _record_dated_audit(
+        db_session,
+        monkeypatch,
+        datetime(2026, 11, 12, 23, 59, 59),
+        actor_id=admin_user["id"],
+        action="CASE_CREATED",
+        entity_type="CASE",
+        details={"day": "nov-12"},
+    )
+    nov_13 = _record_dated_audit(
+        db_session,
+        monkeypatch,
+        datetime(2026, 11, 13, 0, 0, 0),
+        actor_id=admin_user["id"],
+        action="CASE_UPDATED",
+        entity_type="CASE",
+        details={"day": "nov-13"},
+    )
+    nov_28 = _record_dated_audit(
+        db_session,
+        monkeypatch,
+        datetime(2026, 11, 28, 18, 30, 0),
+        actor_id=admin_user["id"],
+        action="CASE_NOTE_ADDED",
+        entity_type="CASE",
+        details={"day": "nov-28"},
+    )
+    nov_29 = _record_dated_audit(
+        db_session,
+        monkeypatch,
+        datetime(2026, 11, 29, 0, 0, 0),
+        actor_id=admin_user["id"],
+        action="USER_LOGIN",
+        entity_type="AUTH",
+        details={"day": "nov-29"},
+    )
+    db_session.commit()
+
+    as_user(admin_user)
+
+    # 1. Archive before Nov 13 -> archives only Nov 12 (count = 1)
+    first_res = client.post("/api/audit/archive", json={"cutoff_date": "2026-11-13"})
+    assert first_res.status_code == status.HTTP_200_OK
+    assert first_res.json()["archived_count"] == 1
+
+    nov_12_meta = db_session.get(AuditLogArchive, nov_12.id)
+    assert nov_12_meta is not None
+    orig_meta_snapshot = (nov_12_meta.archived_at, nov_12_meta.cutoff_at, nov_12_meta.archived_by)
+
+    # 2. Later archive before Nov 29 -> archives only Nov 13 & Nov 28 (count = 2)
+    second_res = client.post("/api/audit/archive", json={"cutoff_date": "2026-11-29"})
+    assert second_res.status_code == status.HTTP_200_OK
+    assert second_res.json()["archived_count"] == 2
+
+    # Previously archived metadata for Nov 12 remains untouched; total archived = 3
+    db_session.refresh(nov_12_meta)
+    assert (nov_12_meta.archived_at, nov_12_meta.cutoff_at, nov_12_meta.archived_by) == orig_meta_snapshot
+    assert db_session.query(AuditLogArchive).count() == 3
+
+    # Nov 29 + the 2 AUDIT_LOGS_ARCHIVED events remain unarchived in main table
+    active_ids = {item["id"] for item in client.get("/api/audit?limit=50").json()["items"]}
+    assert str(nov_12.id) not in active_ids
+    assert str(nov_13.id) not in active_ids
+    assert str(nov_28.id) not in active_ids
+    assert str(nov_29.id) in active_ids
+    assert len(active_ids) == 3

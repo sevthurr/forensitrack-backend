@@ -1,23 +1,91 @@
+import re
 from datetime import datetime, timezone
+from typing import Literal
 from uuid import UUID
 from fastapi import HTTPException, status
-from sqlalchemy import select, func, or_, desc, update
+from sqlalchemy import select, func, or_, desc, text, update
 from sqlalchemy.orm import Session, selectinload
 from sqlalchemy.exc import IntegrityError
 
-from src.entities.models import Case, CaseAssignment, CaseNote, Profile
+from src.entities.models import Case, CaseAssignment, CaseNote, Profile, utc_now
 from src.audit.service import record_audit
 from src.cases.schemas import (
+    CaseArchiveRequest,
     CaseCreate,
     CaseUpdate,
     CaseStatusUpdate,
     CaseNoteCreate,
 )
 
+_FT_NUMBER_RE = re.compile(r"^FT-\d{4}-(\d+)$")
+
+
+def _compute_next_case_suffix(db: Session) -> int:
+    """Compute the next numeric suffix across ALL cases (active + archived)."""
+    existing_numbers = db.execute(select(Case.case_number)).scalars().all()
+    max_suffix = 0
+    for num in existing_numbers:
+        match = _FT_NUMBER_RE.match((num or "").strip())
+        if match:
+            max_suffix = max(max_suffix, int(match.group(1)))
+    return max(max_suffix + 1, len(existing_numbers) + 1)
+
+
+def preview_next_case_number(db: Session) -> str:
+    year = utc_now().year
+    next_suffix = _compute_next_case_suffix(db)
+    dialect_name = db.bind.dialect.name if db.bind is not None else ""
+    if dialect_name == "postgresql":
+        has_seq = db.scalar(
+            text("SELECT to_regclass('public.case_number_seq') IS NOT NULL")
+        )
+        if has_seq:
+            seq_row = db.execute(
+                text("SELECT last_value, is_called FROM public.case_number_seq")
+            ).first()
+            if seq_row:
+                last_val, is_called = seq_row
+                seq_next = last_val + 1 if is_called else last_val
+                next_suffix = max(next_suffix, int(seq_next))
+    return f"FT-{year}-{next_suffix:03d}"
+
+
+def _allocate_next_case_number(db: Session) -> str:
+    year = utc_now().year
+    dialect_name = db.bind.dialect.name if db.bind is not None else ""
+    if dialect_name == "postgresql":
+        has_seq = db.scalar(
+            text("SELECT to_regclass('public.case_number_seq') IS NOT NULL")
+        )
+        if has_seq:
+            while True:
+                seq_val = int(
+                    db.scalar(text("SELECT nextval('public.case_number_seq')"))
+                )
+                candidate = f"FT-{year}-{seq_val:03d}"
+                exists_row = db.scalar(
+                    select(Case.id).where(Case.case_number == candidate)
+                )
+                if not exists_row:
+                    return candidate
+
+    next_suffix = _compute_next_case_suffix(db)
+    while True:
+        candidate = f"FT-{year}-{next_suffix:03d}"
+        exists_row = db.scalar(select(Case.id).where(Case.case_number == candidate))
+        if not exists_row:
+            return candidate
+        next_suffix += 1
+
 
 def create_case(db: Session, case_data: CaseCreate, current_admin: dict) -> Case:
+    resolved_number = (
+        case_data.case_number.strip()
+        if case_data.case_number and case_data.case_number.strip()
+        else _allocate_next_case_number(db)
+    )
     new_case = Case(
-        case_number=case_data.case_number.strip(),
+        case_number=resolved_number,
         title=case_data.title.strip(),
         description=case_data.description.strip() if case_data.description else None,
         created_by=current_admin["id"],
@@ -53,6 +121,7 @@ def list_cases(
     current_user: dict,
     search: str | None = None,
     case_status: str | None = None,
+    archive_filter: Literal["active", "archived", "all"] = "active",
     skip: int = 0,
     limit: int = 50,
 ) -> tuple[int, list[Case]]:
@@ -65,6 +134,11 @@ def list_cases(
         query = query.join(CaseAssignment, Case.id == CaseAssignment.case_id).where(
             CaseAssignment.investigator_id == current_user["id"]
         )
+
+    if archive_filter == "active":
+        query = query.where(Case.archived_at.is_(None))
+    elif archive_filter == "archived":
+        query = query.where(Case.archived_at.is_not(None))
 
     if search:
         pattern = f"%{search.strip()}%"
@@ -130,6 +204,11 @@ def get_case_detail(db: Session, case_id: UUID, current_user: dict) -> dict:
         .order_by(CaseAssignment.assigned_at.asc())
     ).mappings().all()
 
+    archiver_name = None
+    if case.archived_by:
+        archiver = db.get(Profile, case.archived_by)
+        archiver_name = archiver.full_name if archiver else None
+
     case_dict = {
         "id": case.id,
         "case_number": case.case_number,
@@ -137,6 +216,11 @@ def get_case_detail(db: Session, case_id: UUID, current_user: dict) -> dict:
         "description": case.description,
         "status": case.status,
         "created_by": case.created_by,
+        "archived_at": case.archived_at,
+        "archived_by": case.archived_by,
+        "archived_by_name": archiver_name,
+        "archive_reason": case.archive_reason,
+        "archive_integrity_summary": case.archive_integrity_summary,
         "created_at": case.created_at,
         "updated_at": case.updated_at,
         "assigned_investigators": [dict(a) for a in assignments],
@@ -245,6 +329,12 @@ def update_case_status(
             detail="Only administrators can change case status",
         )
 
+    if case.archived_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Case is archived. Unarchive the case before reopening or changing its status.",
+        )
+
     if status_data.status == "open" and case.status != "open":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -268,6 +358,172 @@ def update_case_status(
         db.refresh(case)
 
     return case
+
+
+def archive_case(
+    db: Session,
+    case_id: UUID,
+    archive_data: CaseArchiveRequest,
+    current_admin: dict,
+) -> dict:
+    from src.evidence.service import verify_case_evidence_for_archive
+
+    if current_admin.get("role") != "administrator":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only administrators can archive cases",
+        )
+
+    # Pre-flight validation before slow object-storage verification (no row lock held)
+    pre_case = db.get(Case, case_id)
+    if not pre_case:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Case not found",
+        )
+    if (pre_case.status or "").lower() != "closed":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only closed cases can be archived.",
+        )
+    if pre_case.archived_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Case is already archived.",
+        )
+
+    # Verify all registered evidence files against stored SHA-256 before archiving
+    verification_summary = verify_case_evidence_for_archive(db, case_id, current_admin)
+    if (
+        verification_summary["mismatched_count"] > 0
+        or verification_summary["unavailable_count"] > 0
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "message": (
+                    f"Cannot archive case: {verification_summary['summary_text']}. "
+                    "Review and resolve mismatched or unavailable evidence before archiving."
+                ),
+                "summary": verification_summary,
+                "issues": verification_summary["issues"],
+            },
+        )
+
+    # Acquire short-lived row lock only for the final state transition
+    case = db.execute(
+        select(Case).where(Case.id == case_id).with_for_update()
+    ).scalar_one_or_none()
+    if not case:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Case not found",
+        )
+    if (case.status or "").lower() != "closed":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only closed cases can be archived.",
+        )
+    if case.archived_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Case is already archived.",
+        )
+
+    resolved_reason = archive_data.resolved_reason()
+    stored_summary = {
+        "verified_count": verification_summary["verified_count"],
+        "mismatched_count": verification_summary["mismatched_count"],
+        "unavailable_count": verification_summary["unavailable_count"],
+        "total_count": verification_summary["total_count"],
+        "summary_text": verification_summary["summary_text"],
+        "verified_at": verification_summary["verified_at"],
+    }
+
+    now = utc_now()
+    case.archived_at = now
+    case.archived_by = current_admin["id"]
+    case.archive_reason = resolved_reason
+    case.archive_integrity_summary = stored_summary
+    case.updated_at = now
+
+    record_audit(
+        db=db,
+        actor_id=current_admin["id"],
+        action="CASE_ARCHIVED",
+        entity_type="CASE",
+        entity_id=case.id,
+        details={
+            "case_number": case.case_number,
+            "status": case.status,
+            "archived_at": now.isoformat(),
+            "archive_reason": resolved_reason,
+            "integrity_summary": stored_summary["summary_text"],
+            "verified_count": stored_summary["verified_count"],
+            "mismatched_count": stored_summary["mismatched_count"],
+            "unavailable_count": stored_summary["unavailable_count"],
+        },
+    )
+    db.commit()
+    db.refresh(case)
+    return get_case_detail(db, case.id, current_admin)
+
+
+def unarchive_case(
+    db: Session,
+    case_id: UUID,
+    current_admin: dict,
+) -> dict:
+    if current_admin.get("role") != "administrator":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only administrators can unarchive cases",
+        )
+
+    case = db.execute(
+        select(Case).where(Case.id == case_id).with_for_update()
+    ).scalar_one_or_none()
+    if not case:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Case not found",
+        )
+
+    if case.archived_at is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Case is not archived.",
+        )
+
+    previous_archived_at = case.archived_at
+    previous_reason = case.archive_reason
+    previous_summary = case.archive_integrity_summary
+    now = utc_now()
+    case.archived_at = None
+    case.archived_by = None
+    case.archive_reason = None
+    case.archive_integrity_summary = None
+    case.updated_at = now
+
+    record_audit(
+        db=db,
+        actor_id=current_admin["id"],
+        action="CASE_UNARCHIVED",
+        entity_type="CASE",
+        entity_id=case.id,
+        details={
+            "case_number": case.case_number,
+            "status": case.status,
+            "previous_archived_at": previous_archived_at.isoformat(),
+            "previous_archive_reason": previous_reason,
+            "previous_integrity_summary": (
+                previous_summary.get("summary_text") if isinstance(previous_summary, dict) else None
+            ),
+        },
+    )
+    db.commit()
+    db.refresh(case)
+    return get_case_detail(db, case.id, current_admin)
 
 
 def assign_investigator(

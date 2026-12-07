@@ -8,6 +8,7 @@ from src.custody.router import router as custody_router
 from src.audit.router import router as audit_router
 from src.reports.router import router as reports_router
 from src.dashboard.router import router as dashboard_router
+from src.notifications.router import router as notifications_router
 
 
 def register_routes(app: FastAPI):
@@ -19,3 +20,4 @@ def register_routes(app: FastAPI):
     app.include_router(audit_router)
     app.include_router(reports_router)
     app.include_router(dashboard_router)
+    app.include_router(notifications_router)

@@ -1,13 +1,18 @@
 import io
-from datetime import datetime, timedelta, timezone
+import re
+import tempfile
+import zipfile
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID
 from xml.sax.saxutils import escape
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session, aliased
 
-from reportlab.lib.pagesizes import letter
+from reportlab.lib.pagesizes import A4, landscape, letter
+from pypdf import PdfReader, PdfWriter
 from reportlab.platypus import (
     SimpleDocTemplate,
     Paragraph,
@@ -34,8 +39,9 @@ from src.entities.models import (
     CaseNote,
     Profile,
 )
-from src.audit.service import record_audit
+from src.audit.service import format_action_label, list_audit_logs, record_audit
 from src.cases.service import get_case
+from src.reports.schemas import BulkCaseReportRequest
 
 
 _FONTS_DIR = Path(__file__).resolve().parent / "fonts"
@@ -106,9 +112,10 @@ class _NumberedFooterCanvas(rl_canvas.Canvas):
         super().save()
 
     def _draw_footer(self, total_pages: int):
-        width, _ = letter
-        left_x = 46
-        right_x = width - 46
+        page_size = self._footer_meta.get("page_size", letter)
+        width, _ = page_size
+        left_x = self._footer_meta.get("margin_x", 46)
+        right_x = width - left_x
         sans_font = self._footer_meta.get("sans_font", "Helvetica")
         mono_font = self._footer_meta.get("mono_font", "Courier")
         self.saveState()
@@ -187,15 +194,15 @@ def _brand_mark() -> Drawing:
     return d
 
 
-def generate_case_pdf_report(
+def _build_case_pdf_bytes(
     db: Session,
-    case_id: UUID,
+    case: Case,
     current_user: dict,
-) -> bytes:
-    # 1. Verify case access
-    case = get_case(db, case_id, current_user)
+) -> tuple[bytes, int]:
+    """Build single-case PDF bytes using the shared ForensiTrack ReportLab template."""
+    case_id = case.id
 
-    # 2. Gather case data (read-only)
+    # Gather case data (read-only)
     assignments = db.execute(
         select(Profile.full_name, CaseAssignment.assigned_at)
         .join(Profile, CaseAssignment.investigator_id == Profile.id)
@@ -536,6 +543,52 @@ def generate_case_pdf_report(
     story.append(Paragraph(escape(case.description or "No case description provided."), body_style))
     story.append(Spacer(1, 10))
 
+    if getattr(case, "archived_at", None) is not None:
+        archiver_name = "Administrator"
+        if getattr(case, "archived_by", None):
+            archiver_row = db.get(Profile, case.archived_by)
+            if archiver_row and archiver_row.full_name:
+                archiver_name = archiver_row.full_name
+        integrity_summary = getattr(case, "archive_integrity_summary", None) or {}
+        integrity_text = (
+            integrity_summary.get("summary_text")
+            if isinstance(integrity_summary, dict)
+            else None
+        ) or "Not recorded"
+        story.extend(_section_header("Archive Information"))
+        arch_data = [
+            [
+                Paragraph("ARCHIVED ON (PHT)", label_style),
+                Paragraph("ARCHIVED BY", label_style),
+            ],
+            [
+                Paragraph(_format_pht(case.archived_at), value_mono_style),
+                Paragraph(escape(archiver_name), value_style),
+            ],
+            [
+                Paragraph("ARCHIVE REASON", label_style),
+                Paragraph("EVIDENCE INTEGRITY AT ARCHIVE", label_style),
+            ],
+            [
+                Paragraph(escape(getattr(case, "archive_reason", None) or "—"), value_style),
+                Paragraph(escape(integrity_text), value_style),
+            ],
+        ]
+        arch_tbl = Table(arch_data, colWidths=[260, 260])
+        arch_tbl.setStyle(
+            TableStyle(
+                [
+                    ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+                    ("TOPPADDING", (0, 0), (-1, -1), 1),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ]
+            )
+        )
+        story.append(arch_tbl)
+        story.append(Spacer(1, 10))
+
     # B. Evidence Inventory
     story.extend(_section_header(f"Evidence Inventory ({len(evidence_rows)})"))
     initial_custodian_by_ev = {
@@ -760,6 +813,16 @@ def generate_case_pdf_report(
     )
     pdf_bytes = buffer.getvalue()
     buffer.close()
+    return pdf_bytes, len(evidence_rows)
+
+
+def generate_case_pdf_report(
+    db: Session,
+    case_id: UUID,
+    current_user: dict,
+) -> bytes:
+    case = get_case(db, case_id, current_user)
+    pdf_bytes, evidence_count = _build_case_pdf_bytes(db=db, case=case, current_user=current_user)
 
     # Record audit log
     record_audit(
@@ -770,10 +833,505 @@ def generate_case_pdf_report(
         entity_id=case_id,
         details={
             "case_number": case.case_number,
-            "evidence_count": len(evidence_rows),
+            "evidence_count": evidence_count,
             "report_type": "PDF",
         },
     )
     db.commit()
 
     return pdf_bytes
+
+
+MAX_BULK_CASE_REPORTS = 25
+
+
+def _sanitize_case_pdf_filename(
+    case_number: str | None,
+    case_id: UUID,
+    used_names: set[str],
+) -> str:
+    raw = (case_number or str(case_id)).strip()
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", raw).strip("._") or str(case_id)
+    candidate = f"{safe}_Case_Report.pdf"
+    if candidate in used_names:
+        candidate = f"{safe}_{str(case_id)[:8]}_Case_Report.pdf"
+    counter = 2
+    while candidate in used_names:
+        candidate = f"{safe}_{str(case_id)[:8]}_{counter}_Case_Report.pdf"
+        counter += 1
+    used_names.add(candidate)
+    return candidate
+
+
+def generate_bulk_cases_report(
+    db: Session,
+    payload: BulkCaseReportRequest,
+    current_admin: dict,
+) -> tuple[tempfile.SpooledTemporaryFile, str, str, int]:
+    """
+    Administrator-only bulk PDF report generator.
+    Supports:
+    - output_format='zip': ZIP archive of individual Case PDFs
+    - output_format='pdf': Single combined PDF merging individual Case PDFs
+    Generates PDFs sequentially into a SpooledTemporaryFile using the shared
+    _build_case_pdf_bytes() builder and records one BULK_REPORT_GENERATED event.
+    """
+    if current_admin.get("role") != "administrator":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only administrators can generate bulk case reports.",
+        )
+
+    if payload.scope == "selected":
+        unique_ids = list(dict.fromkeys(payload.case_ids))
+        if len(unique_ids) > MAX_BULK_CASE_REPORTS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Selected {len(unique_ids)} cases exceeds the maximum of "
+                    f"{MAX_BULK_CASE_REPORTS} case reports per export. Narrow your selection "
+                    "or generate another batch."
+                ),
+            )
+        found_cases = db.execute(select(Case).where(Case.id.in_(unique_ids))).scalars().all()
+        by_id = {c.id: c for c in found_cases}
+        missing = [str(cid) for cid in unique_ids if cid not in by_id]
+        if missing:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Case(s) not found: {', '.join(missing)}",
+            )
+        ordered_cases = [by_id[cid] for cid in unique_ids]
+        if not payload.include_archived and any(c.archived_at is not None for c in ordered_cases):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="One or more selected cases are archived. Check 'Include Archived Cases' to export them.",
+            )
+        target_cases = ordered_cases
+    else:
+        query = select(Case)
+        if not payload.include_archived:
+            query = query.where(Case.archived_at.is_(None))
+        if payload.status:
+            query = query.where(Case.status == payload.status)
+        target_cases = db.execute(query.order_by(Case.created_at.desc())).scalars().all()
+
+        if not target_cases:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No eligible cases matched the selected report options.",
+            )
+        if len(target_cases) > MAX_BULK_CASE_REPORTS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Export matches {len(target_cases)} cases, which exceeds the maximum of "
+                    f"{MAX_BULK_CASE_REPORTS} case reports per export. Use Selected Cases or filter "
+                    "by status to generate a smaller batch."
+                ),
+            )
+
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    tmp_file = tempfile.SpooledTemporaryFile(max_size=10 * 1024 * 1024, mode="w+b")
+    try:
+        if payload.output_format == "pdf":
+            writer = PdfWriter()
+            for case in target_cases:
+                pdf_bytes, _ = _build_case_pdf_bytes(db=db, case=case, current_user=current_admin)
+                reader = PdfReader(io.BytesIO(pdf_bytes))
+                for page in reader.pages:
+                    writer.add_page(page)
+                del pdf_bytes
+            writer.write(tmp_file)
+            filename = f"ForensiTrack_Bulk_Case_Report_{today_str}.pdf"
+            media_type = "application/pdf"
+            report_type = "COMBINED_PDF"
+        else:
+            used_names: set[str] = set()
+            with zipfile.ZipFile(tmp_file, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for case in target_cases:
+                    pdf_bytes, _ = _build_case_pdf_bytes(db=db, case=case, current_user=current_admin)
+                    entry_name = _sanitize_case_pdf_filename(case.case_number, case.id, used_names)
+                    zf.writestr(entry_name, pdf_bytes)
+                    del pdf_bytes
+            filename = f"ForensiTrack_Case_Reports_{today_str}.zip"
+            media_type = "application/zip"
+            report_type = "ZIP_PDF"
+
+        tmp_file.seek(0)
+        record_audit(
+            db=db,
+            actor_id=current_admin["id"],
+            action="BULK_REPORT_GENERATED",
+            entity_type="CASE",
+            entity_id=None,
+            details={
+                "case_count": len(target_cases),
+                "case_numbers": [c.case_number for c in target_cases],
+                "include_archived": payload.include_archived,
+                "scope": payload.scope,
+                "report_type": report_type,
+            },
+        )
+        db.commit()
+    except Exception:
+        tmp_file.close()
+        raise
+
+    return tmp_file, filename, media_type, len(target_cases)
+
+
+def generate_bulk_cases_zip_report(
+    db: Session,
+    payload: BulkCaseReportRequest,
+    current_admin: dict,
+) -> tuple[tempfile.SpooledTemporaryFile, str, int]:
+    tmp_file, filename, _, count = generate_bulk_cases_report(db, payload, current_admin)
+    return tmp_file, filename, count
+
+
+MAX_AUDIT_REPORT_RECORDS = 2000
+
+
+def _summarize_audit_details(details: dict | None, max_len: int = 240) -> str:
+    if not details:
+        return "—"
+    parts = []
+    for k, v in details.items():
+        val_str = str(v) if not isinstance(v, (dict, list)) else str(v)
+        parts.append(f"{k}: {val_str}")
+    joined = " · ".join(parts)
+    if len(joined) > max_len:
+        return joined[: max_len - 15].rstrip() + "... [truncated]"
+    return joined
+
+
+def generate_audit_pdf_report(
+    db: Session,
+    *,
+    current_admin: dict,
+    include_recent: bool,
+    include_archived: bool,
+    use_date_range: bool,
+    start_date: date | None = None,
+    end_date: date | None = None,
+) -> tuple[bytes, int]:
+    """
+    Generates a compact landscape A4 PDF Audit Activity Report for Administrators.
+    """
+    if not include_recent and not include_archived:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Select at least one log scope (Recent Logs or Archived Logs).",
+        )
+
+    start_dt: datetime | None = None
+    end_dt: datetime | None = None
+    if use_date_range:
+        if start_date is None or end_date is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Both From and To dates are required when filtering by custom date range.",
+            )
+        if start_date > end_date:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="From date cannot be later than To date.",
+            )
+        start_dt = datetime(start_date.year, start_date.month, start_date.day, 0, 0, 0)
+        end_dt = datetime(end_date.year, end_date.month, end_date.day, 23, 59, 59, 999999)
+
+    if include_recent and include_archived:
+        archive_scope = "all"
+        scope_label = "Recent & Archived Logs (All)"
+    elif include_recent:
+        archive_scope = "recent"
+        scope_label = "Recent Logs (Unarchived)"
+    else:
+        archive_scope = "archived"
+        scope_label = "Archived Logs"
+
+    date_range_label = (
+        f"{start_date.isoformat()} to {end_date.isoformat()} (Inclusive)"
+        if use_date_range and start_date and end_date
+        else "All dates"
+    )
+
+    total, items = list_audit_logs(
+        db=db,
+        current_user=current_admin,
+        archive_scope=archive_scope,
+        start_date=start_dt,
+        end_date=end_dt,
+        sort_order="desc",
+        skip=0,
+        limit=MAX_AUDIT_REPORT_RECORDS,
+    )
+
+    if total > MAX_AUDIT_REPORT_RECORDS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Export matches {total} audit records, which exceeds the maximum limit of "
+                f"{MAX_AUDIT_REPORT_RECORDS} records per PDF. Narrow the scope or date range and try again."
+            ),
+        )
+
+    fonts = _ensure_fonts()
+    f_display = fonts["display"]
+    f_sans = fonts["sans"]
+    f_sans_med = fonts["sans_med"]
+    f_mono = fonts["mono"]
+
+    page_size = landscape(A4)
+    margin_x = 36
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=page_size,
+        rightMargin=margin_x,
+        leftMargin=margin_x,
+        topMargin=30,
+        bottomMargin=52,
+        title="ForensiTrack Audit Activity Report",
+    )
+
+    c_ink = colors.HexColor("#171717")
+    c_mute = colors.HexColor("#525252")
+    c_line = colors.HexColor("#D4D4D4")
+    c_bg_soft = colors.HexColor("#F5F5F5")
+    c_gold = colors.HexColor("#8A6D12")
+
+    styles = getSampleStyleSheet()
+    brand_title_style = ParagraphStyle(
+        "AuditBrandTitle",
+        parent=styles["Normal"],
+        fontName=f_display,
+        fontSize=15,
+        textColor=c_ink,
+        leading=17,
+    )
+    report_title_style = ParagraphStyle(
+        "AuditReportTitle",
+        parent=styles["Normal"],
+        fontName=f_sans_med,
+        fontSize=12,
+        textColor=c_ink,
+        alignment=TA_RIGHT,
+        leading=15,
+    )
+    meta_label_style = ParagraphStyle(
+        "AuditMetaLabel",
+        parent=styles["Normal"],
+        fontName=f_sans_med,
+        fontSize=7.8,
+        textColor=c_mute,
+        leading=10,
+    )
+    meta_val_style = ParagraphStyle(
+        "AuditMetaVal",
+        parent=styles["Normal"],
+        fontName=f_sans,
+        fontSize=8.5,
+        textColor=c_ink,
+        leading=11,
+    )
+    th_style = ParagraphStyle(
+        "AuditTableHead",
+        parent=styles["Normal"],
+        fontName=f_sans_med,
+        fontSize=8,
+        textColor=c_ink,
+        leading=10,
+    )
+    cell_style = ParagraphStyle(
+        "AuditTableCell",
+        parent=styles["Normal"],
+        fontName=f_sans,
+        fontSize=7.8,
+        textColor=c_ink,
+        leading=10,
+        wordWrap="CJK",
+    )
+    cell_mono_style = ParagraphStyle(
+        "AuditTableMono",
+        parent=styles["Normal"],
+        fontName=f_mono,
+        fontSize=7.2,
+        textColor=c_ink,
+        leading=9.5,
+    )
+    empty_style = ParagraphStyle(
+        "AuditEmpty",
+        parent=styles["Normal"],
+        fontName=f_sans,
+        fontSize=9,
+        textColor=c_mute,
+        leading=13,
+    )
+
+    gen_time = _format_pht(datetime.now(timezone.utc))
+    story: list = []
+
+    brand_left = Table(
+        [[_brand_mark(), Paragraph("ForensiTrack", brand_title_style)]],
+        colWidths=[32, 180],
+    )
+    brand_left.setStyle(
+        TableStyle(
+            [
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                ("TOPPADDING", (0, 0), (-1, -1), 0),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+            ]
+        )
+    )
+
+    header_tbl = Table(
+        [[brand_left, Paragraph("Audit Activity Report", report_title_style)]],
+        colWidths=[420, 350],
+    )
+    header_tbl.setStyle(
+        TableStyle(
+            [
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                ("TOPPADDING", (0, 0), (-1, -1), 0),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+            ]
+        )
+    )
+    story.append(header_tbl)
+    story.append(HRFlowable(width="100%", thickness=1.0, color=c_gold, spaceAfter=8))
+
+    meta_tbl = Table(
+        [
+            [
+                Paragraph("SCOPE", meta_label_style),
+                Paragraph("DATE RANGE", meta_label_style),
+                Paragraph("GENERATED (PHT)", meta_label_style),
+                Paragraph("TOTAL RECORDS", meta_label_style),
+            ],
+            [
+                Paragraph(escape(scope_label), meta_val_style),
+                Paragraph(escape(date_range_label), meta_val_style),
+                Paragraph(escape(f"{gen_time} PHT"), meta_val_style),
+                Paragraph(str(total), meta_val_style),
+            ],
+        ],
+        colWidths=[210, 230, 200, 130],
+    )
+    meta_tbl.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, -1), c_bg_soft),
+                ("BOX", (0, 0), (-1, -1), 0.6, c_line),
+                ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+                ("TOPPADDING", (0, 0), (-1, 0), 5),
+                ("BOTTOMPADDING", (0, 0), (-1, 0), 2),
+                ("TOPPADDING", (0, 1), (-1, 1), 0),
+                ("BOTTOMPADDING", (0, 1), (-1, 1), 6),
+            ]
+        )
+    )
+    story.append(meta_tbl)
+    story.append(Spacer(1, 10))
+
+    if items:
+        table_rows = [
+            [
+                Paragraph("TIMESTAMP (PHT)", th_style),
+                Paragraph("USER", th_style),
+                Paragraph("ACTION", th_style),
+                Paragraph("RECORD TYPE", th_style),
+                Paragraph("DETAILS", th_style),
+            ]
+        ]
+        for entry in items:
+            ts_str = _format_pht(entry.get("created_at"))
+            actor_display = entry.get("actor_name") or (
+                str(entry["actor_id"]) if entry.get("actor_id") else "System"
+            )
+            action_label = format_action_label(str(entry.get("action") or ""))
+            record_type = str(entry.get("entity_type") or "—")
+            details_text = _summarize_audit_details(entry.get("details"))
+
+            table_rows.append(
+                [
+                    Paragraph(escape(ts_str), cell_mono_style),
+                    Paragraph(escape(actor_display), cell_style),
+                    Paragraph(escape(action_label), cell_style),
+                    Paragraph(escape(record_type), cell_mono_style),
+                    Paragraph(escape(details_text), cell_style),
+                ]
+            )
+
+        audit_tbl = Table(
+            table_rows,
+            colWidths=[118, 112, 140, 78, 322],
+            repeatRows=1,
+        )
+        audit_tbl.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, 0), c_bg_soft),
+                    ("LINEBELOW", (0, 0), (-1, 0), 0.8, c_ink),
+                    ("LINEBELOW", (0, 1), (-1, -1), 0.4, c_line),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                    ("TOPPADDING", (0, 0), (-1, -1), 4),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ]
+            )
+        )
+        story.append(audit_tbl)
+    else:
+        story.append(
+            Paragraph(
+                "No audit records matched the selected scope and date range.",
+                empty_style,
+            )
+        )
+
+    footer_meta = {
+        "generated_at": gen_time,
+        "generated_by": current_admin.get("full_name") or "Administrator",
+        "sans_font": f_sans,
+        "mono_font": f_mono,
+        "page_size": page_size,
+        "margin_x": margin_x,
+    }
+    doc.build(
+        story,
+        canvasmaker=lambda *args, **kwargs: _NumberedFooterCanvas(
+            *args, footer_meta=footer_meta, **kwargs
+        ),
+    )
+    pdf_bytes = buffer.getvalue()
+    buffer.close()
+
+    record_audit(
+        db=db,
+        actor_id=current_admin["id"],
+        action="AUDIT_REPORT_GENERATED",
+        entity_type="AUDIT",
+        entity_id=None,
+        details={
+            "scope": archive_scope,
+            "include_recent": include_recent,
+            "include_archived": include_archived,
+            "use_date_range": use_date_range,
+            "start_date": start_date.isoformat() if use_date_range and start_date else None,
+            "end_date": end_date.isoformat() if use_date_range and end_date else None,
+            "exported_count": total,
+            "report_type": "PDF",
+        },
+    )
+    db.commit()
+
+    return pdf_bytes, total
